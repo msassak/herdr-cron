@@ -4,7 +4,7 @@
 
 Set up a schedule once, then log in normally. Jobs run without opening a terminal, Herdr.app, or an `hc` pane for the scheduler. Jobs still run in attachable Herdr Core terminals. Closing a terminal, locking the screen, or switching users must not stop scheduling. Logging out ends scheduling; signing in again does not replay missed runs. No `sudo`, system-wide service, or shell startup edits.
 
-The first version supports **macOS desktop login only**. SSH-only login and Linux service setup are deferred. Existing manual `serve` behavior is unchanged.
+The service starts at **macOS desktop login**, not SSH login. Existing manual `serve` behavior is unchanged.
 
 ## Setup and daily use
 
