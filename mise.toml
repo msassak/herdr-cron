@@ -1,6 +1,14 @@
 [tools]
 rust = "1.99.0"
 
+[tasks.build]
+description = "Build the debug executable"
+run = "cargo build --locked"
+
+[tasks.build-release]
+description = "Build the release executable"
+run = "cargo build --release --locked"
+
 [tasks.tests]
 description = "Run unit and CLI tests"
 run = "cargo test --locked"

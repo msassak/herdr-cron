@@ -85,6 +85,13 @@ The LaunchAgent uses the resolved `hc` path, your home, and the relevant XDG and
 - The supervisor records each launch before asking Core to start the job. On restart, it matches labelled terminals to the ledger. A launch that may have happened but cannot be confirmed is marked `unknown`, never reissued.
 - `history` shows the terminal ID, exit result and output tail (up to 1,000 scrollback lines plus the screen, capped at 64 KiB). It is not a raw stdout/stderr log. The supervisor removes finished terminals only after saving the result. Run history is not automatically pruned.
 
+## Local builds
+
+```sh
+mise run build          # target/debug/herdr-cron
+mise run build-release  # target/release/herdr-cron
+```
+
 ## Tests
 
 ```sh
