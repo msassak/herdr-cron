@@ -9,9 +9,9 @@ Notes for work after the [MVP](herdr-cron.md).
 - **How it works:** Explain what `herdr-cron` owns versus what Core owns, where state lives, how overlap and missed runs work, and what restart recovery can and cannot guarantee.
 - **Development:** Cover mise, the build and lint commands, all three test tasks, and how the end-to-end test isolates Core.
 
-## Decide how to run the supervisor
+## Run the supervisor at login
 
-`herdr-cron serve` can already run outside `hc`; it calls `hc` to start and inspect jobs. Running the supervisor inside `hc` makes the supervisor itself attachable, not boot-persistent. Decide which launch method to recommend by default: foreground for setup, an `hc` terminal for manual use, or `launchd`/`systemd` for unattended startup. Check how each reaches the same Core session and where its logs go.
+Use a per-user OS service for regular use and foreground `serve` for testing. See the [login service and doctor plan](login-service.md).
 
 ## Define crontab compatibility
 
