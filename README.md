@@ -13,7 +13,7 @@ mise install
 mise exec -- cargo install --locked --path .
 ```
 
-Write a crontab, for example `~/.config/herdr-cron/crontab`:
+Create `~/.config/herdr-cron/` (or `$XDG_CONFIG_HOME/herdr-cron/`) and write a file named `crontab` in it:
 
 ```cron
 # Run a backup on weekdays at 08:30
@@ -23,26 +23,60 @@ Write a crontab, for example `~/.config/herdr-cron/crontab`:
 ```
 
 ```sh
-herdr-cron check ~/.config/herdr-cron/crontab
-herdr-cron serve ~/.config/herdr-cron/crontab
+herdr-cron check
 herdr-cron history --limit 10
 ```
 
-To keep the supervisor in its own attachable terminal:
+For a manual run, use `herdr-cron serve`. Both `check` and `serve` also accept an explicit crontab path. To attach to the supervisor itself, start it in an `hc` terminal:
 
 ```sh
 hc run --bg --no-parent --name herdr-cron -- \
   herdr-cron serve "$HOME/.config/herdr-cron/crontab"
 ```
 
-`serve` stays in the foreground and reads the file once. Restart it to apply changes. Jobs already started survive a supervisor exit. Use `launchd` or `systemd` if the supervisor must start after a reboot; `hc --keep` does not rerun programs.
+`serve` stays in the foreground and reads the file once. Restart it to apply changes. Jobs already started survive a supervisor exit. `hc --keep` does not rerun programs.
+
+## Start at macOS login
+
+From your regular user account, with any manual `serve` stopped:
+
+```sh
+herdr-cron daemon install
+herdr-cron doctor
+```
+
+This installs a LaunchAgent that runs while you're logged into the macOS desktop. You don't need an open terminal or Herdr.app. SSH-only login doesn't start it. `doctor` checks your settings, reports whether the agent is enabled for login and whether it is running now, and suggests fixes without changing anything.
+
+Supervisor logs are in `~/Library/Logs/herdr-cron/daemon.log`. Use `herdr-cron history` for job output. After editing the crontab, restart the loaded agent:
+
+```sh
+launchctl kickstart -k "gui/$(id -u)/com.github.msassak.herdr-cron"
+```
+
+If you change the `hc` executable, login environment, or Core target, run `herdr-cron daemon install` again to refresh the agent. An unchanged install leaves a running scheduler alone. `herdr-cron daemon uninstall` stops and removes the agent but keeps your config, logs, and run history.
+
+### Optional settings
+
+In the same config directory as the default crontab, add `config.toml` to customize any of these settings:
+
+```toml
+crontab = "crontab"                 # Default: the sibling crontab file
+cwd = "/Users/you/Work"            # Default: your home directory
+state_dir = "/Users/you/cron-state" # Default: $XDG_STATE_HOME/herdr-cron or ~/.local/state/herdr-cron
+timezone = "America/New_York"     # Default: TZ or system timezone
+hc = "/absolute/path/to/hc"        # Default: find hc on PATH
+```
+
+Relative paths in the file resolve from its directory. Set `hc_session` or `hc_socket` to use a non-default Core. Settings take precedence over environment defaults (`HERDR_CRON_HC`, `HC_SESSION`, `HC_SOCKET`, and `TZ`). Explicit manual CLI options take precedence over the file.
+
+The LaunchAgent uses the resolved `hc` path, your home, and the relevant XDG and Core settings. It doesn't activate mise or read a shell profile. If the scheduler starts Core, jobs may get only the `hc` directory and standard macOS directories on `PATH`. Use absolute tool paths or set `PATH` in your job scripts.
 
 ## Crontab rules
 
 - Five time fields followed by a `/bin/sh -c` command. Blank lines and full-line comments are ignored. Lists, ranges, steps, month and weekday names, and Sunday as `0` or `7` are supported. When both day fields are restricted, either may match.
-- Timezone comes from `--timezone`, then `TZ` (an IANA name, such as `America/New_York`), then the system timezone. A skipped local time never fires. A repeated local time can fire twice, once per UTC instant, subject to overlap policy.
+- Timezone comes from `--timezone`, `config.toml`, `TZ`, then the system timezone. Use an IANA name such as `America/New_York`. A skipped local time never fires. A repeated local time can fire twice, once per UTC instant, subject to overlap policy.
 - No special `@` schedules, crontab environment assignments, or unescaped `%` stdin syntax. Use `\%` for a literal `%`. Identical job lines are rejected. A job's schedule fields and command define its identity, independent of line order. Editing either creates a new job identity.
-- Jobs start in `$HOME` unless `serve --cwd` is set, and get Herdr Core’s environment. Keep credentials out of commands: the command text and terminal output are stored in local history.
+- Jobs start in `$HOME` unless `cwd` or `serve --cwd` is set, and get Herdr Core’s environment. Keep credentials out of commands: the command text and terminal output are stored in local history.
 
 ## Runs and recovery
 

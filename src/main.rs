@@ -1,3 +1,8 @@
+mod config;
+#[cfg(target_os = "macos")]
+mod daemon;
+#[cfg(target_os = "macos")]
+mod doctor;
 mod hc;
 mod ledger;
 mod schedule;
@@ -8,7 +13,6 @@ use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use clap::{Parser, Subcommand};
 use std::{
-    env, fs,
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -30,14 +34,16 @@ struct Cli {
 enum Command {
     /// Parse a crontab and show its upcoming runs.
     Check {
-        crontab: PathBuf,
+        /// Crontab file (defaults to the configured crontab).
+        crontab: Option<PathBuf>,
         /// Upcoming times per job.
         #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..=20))]
         next: u32,
     },
     /// Run the scheduler in the foreground.
     Serve {
-        crontab: PathBuf,
+        /// Crontab file (defaults to the configured crontab).
+        crontab: Option<PathBuf>,
         /// Working directory of jobs (default: your home directory).
         #[arg(long)]
         cwd: Option<PathBuf>,
@@ -47,44 +53,39 @@ enum Command {
         #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=1_000))]
         limit: u32,
     },
+    /// Check the schedule, login setup, and current service state without changing them.
+    #[cfg(target_os = "macos")]
+    Doctor,
+    /// Manage the macOS per-user login service.
+    #[cfg(target_os = "macos")]
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonAction,
+    },
 }
 
-fn home() -> Result<PathBuf> {
-    env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .context("HOME must name an absolute path")
+#[cfg(target_os = "macos")]
+#[derive(Subcommand)]
+enum DaemonAction {
+    /// Install and start the LaunchAgent. At later logins, launchd starts it.
+    Install,
+    /// Remove the LaunchAgent, keeping config, logs, and history.
+    Uninstall,
 }
 
-fn state_dir(explicit: Option<PathBuf>) -> Result<PathBuf> {
-    if let Some(dir) = explicit {
-        return Ok(dir);
-    }
-    let base = match env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-    {
-        Some(path) => path,
-        None => home()?.join(".local/state"),
-    };
-    Ok(base.join("herdr-cron"))
+#[cfg(target_os = "macos")]
+fn login_settings(state_dir: Option<PathBuf>, timezone: Option<Tz>) -> Result<config::Settings> {
+    no_login_overrides(state_dir, timezone)?;
+    config::Settings::load(config::Overrides::default())
 }
 
-fn timezone(explicit: Option<Tz>) -> Result<Tz> {
-    if let Some(zone) = explicit {
-        return Ok(zone);
-    }
-    let name = match env::var("TZ") {
-        Ok(name) if !name.is_empty() => name,
-        _ => iana_time_zone::get_timezone().context("detect system timezone; pass --timezone")?,
-    };
-    name.parse()
-        .map_err(|_| anyhow::anyhow!("unknown IANA timezone {name:?}; pass --timezone"))
-}
-
-fn load(path: &Path) -> Result<Vec<schedule::Job>> {
-    let contents = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-    schedule::parse(&contents).with_context(|| format!("parse {}", path.display()))
+#[cfg(target_os = "macos")]
+fn no_login_overrides(state_dir: Option<PathBuf>, timezone: Option<Tz>) -> Result<()> {
+    ensure!(
+        state_dir.is_none() && timezone.is_none(),
+        "set state_dir and timezone in config.toml for the login service"
+    );
+    Ok(())
 }
 
 fn print_check(jobs: &[schedule::Job], zone: Tz, count: u32, now: DateTime<Utc>) {
@@ -154,31 +155,84 @@ fn print_history(dir: &Path, limit: u32) -> Result<()> {
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Check { crontab, next } => {
-            print_check(&load(&crontab)?, timezone(cli.timezone)?, next, Utc::now())
+            let settings = config::Settings::load(config::Overrides {
+                crontab,
+                state_dir: cli.state_dir,
+                timezone: cli.timezone,
+                ..Default::default()
+            })?;
+            print_check(&settings.jobs()?, settings.timezone, next, Utc::now());
         }
         Command::Serve { crontab, cwd } => {
-            let jobs = load(&crontab)?;
-            let work_dir = match cwd {
-                Some(dir) => dir,
-                None => home()?,
-            }
-            .canonicalize()
-            .context("resolve job working directory")?;
+            let settings = config::Settings::load(config::Overrides {
+                crontab,
+                cwd,
+                state_dir: cli.state_dir,
+                timezone: cli.timezone,
+            })?;
+            let jobs = settings.jobs()?;
+            let work_dir = settings.cwd.canonicalize().with_context(|| {
+                format!("resolve job working directory {}", settings.cwd.display())
+            })?;
             ensure!(
                 work_dir.is_dir(),
                 "job working directory is not a directory: {}",
                 work_dir.display()
             );
-            let core = hc::Hc::new(env::var_os("HERDR_CRON_HC").unwrap_or_else(|| "hc".into()));
+            let core =
+                hc::Hc::new(settings.hc_executable()?.into_os_string()).with_env(settings.core_env);
             supervisor::serve(
                 &core,
-                &state_dir(cli.state_dir)?,
+                &settings.state_dir,
                 &work_dir,
                 &jobs,
-                timezone(cli.timezone)?,
+                settings.timezone,
             )?;
         }
-        Command::History { limit } => print_history(&state_dir(cli.state_dir)?, limit)?,
+        Command::History { limit } => {
+            print_history(&config::history_state_dir(cli.state_dir)?, limit)?
+        }
+        #[cfg(target_os = "macos")]
+        Command::Doctor => {
+            let settings = login_settings(cli.state_dir, cli.timezone)?;
+            doctor::run(
+                &settings,
+                &std::env::current_exe().context("locate herdr-cron executable")?,
+            )?;
+        }
+        #[cfg(target_os = "macos")]
+        Command::Daemon {
+            action: DaemonAction::Install,
+        } => {
+            let settings = login_settings(cli.state_dir, cli.timezone)?;
+            let program = std::env::current_exe().context("locate herdr-cron executable")?;
+            let spec = doctor::preflight(&settings, &program)?;
+            let loaded = daemon::install(&spec)?;
+            if loaded {
+                println!("LaunchAgent loaded. Run `herdr-cron doctor` to check it.");
+            } else {
+                println!(
+                    "LaunchAgent installed for the next desktop login. Run `herdr-cron doctor` after logging in."
+                );
+            }
+            println!("Daemon log: {}", spec.log_path().display());
+        }
+        #[cfg(target_os = "macos")]
+        Command::Daemon {
+            action: DaemonAction::Uninstall,
+        } => {
+            // Uninstall must work even with a broken or missing config.
+            no_login_overrides(cli.state_dir, cli.timezone)?;
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .context("HOME must name an absolute path")?;
+            if daemon::uninstall(&home)? {
+                println!("LaunchAgent removed. Config, logs, and history kept.");
+            } else {
+                println!("No herdr-cron LaunchAgent installed.");
+            }
+        }
     }
     Ok(())
 }

@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -23,11 +24,20 @@ pub struct Terminal {
 #[derive(Clone, Debug)]
 pub struct Hc {
     binary: OsString,
+    env: BTreeMap<String, OsString>,
 }
 
 impl Hc {
     pub fn new(binary: OsString) -> Self {
-        Self { binary }
+        Self {
+            binary,
+            env: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_env(mut self, env: BTreeMap<String, OsString>) -> Self {
+        self.env = env;
+        self
     }
 
     pub fn list(&self, owner: &str) -> Result<Vec<Terminal>> {
@@ -139,7 +149,7 @@ impl Hc {
 
     fn command(&self) -> Command {
         let mut command = Command::new(&self.binary);
-        command.stdin(Stdio::null());
+        command.stdin(Stdio::null()).envs(&self.env);
         command
     }
 }
