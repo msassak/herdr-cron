@@ -45,7 +45,7 @@ herdr-cron daemon install
 herdr-cron doctor
 ```
 
-This installs a LaunchAgent that runs while you're logged into the macOS desktop. You don't need an open terminal or Herdr.app. SSH-only login doesn't start it. `doctor` checks your settings, reports whether the agent is enabled for login and whether it is running now, and suggests fixes without changing anything.
+This installs a LaunchAgent that runs while you're logged into the macOS desktop. You don't need an open terminal or Herdr.app. SSH-only login doesn't start it. `doctor` checks your settings, reports whether the agent is enabled for login and whether it is running now, and suggests fixes without changing anything. It uses color in a terminal; set `NO_COLOR=1` for plain text.
 
 Supervisor logs are in `~/Library/Logs/herdr-cron/daemon.log`. Use `herdr-cron history` for job output. After editing the crontab, restart the loaded agent:
 

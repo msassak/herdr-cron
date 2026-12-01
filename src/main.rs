@@ -238,10 +238,20 @@ fn run(cli: Cli) -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
+    let cli = Cli::parse();
+    #[cfg(target_os = "macos")]
+    let is_doctor = matches!(cli.command, Command::Doctor);
+    match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("herdr-cron: {error:#}");
+            let diagnostic = format!("herdr-cron: {error:#}");
+            #[cfg(target_os = "macos")]
+            let diagnostic = if is_doctor {
+                doctor::style_error(&diagnostic)
+            } else {
+                diagnostic
+            };
+            eprintln!("{diagnostic}");
             ExitCode::FAILURE
         }
     }

@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{self, BufRead, BufReader, ErrorKind, IsTerminal, Read, Write};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -90,10 +90,43 @@ fn count(findings: &[Finding], level: Level) -> usize {
     findings.iter().filter(|f| f.level == level).count()
 }
 
-fn render(findings: &[Finding]) -> String {
+#[derive(Clone, Copy)]
+enum Color {
+    Heading,
+    Success,
+    Warning,
+    Error,
+}
+
+impl Color {
+    fn paint(self, enabled: bool, text: &str) -> String {
+        if !enabled {
+            return text.to_owned();
+        }
+        let code = match self {
+            Self::Heading => "1;36",
+            Self::Success => "32",
+            Self::Warning => "33",
+            Self::Error => "31",
+        };
+        format!("\x1b[{code}m{text}\x1b[0m")
+    }
+}
+
+fn terminal_color(output: impl IsTerminal) -> bool {
+    output.is_terminal()
+        && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
+        && !std::env::var("TERM").is_ok_and(|value| value == "dumb")
+}
+
+pub(super) fn style_error(message: &str) -> String {
+    Color::Error.paint(terminal_color(io::stderr()), message)
+}
+
+fn render(findings: &[Finding], color: bool) -> String {
     let mut out = String::new();
     for section in Section::ALL {
-        let _ = writeln!(out, "{}", section.title());
+        let _ = writeln!(out, "{}", Color::Heading.paint(color, section.title()));
         findings
             .iter()
             .filter(|f| f.section == section && f.level == Level::Ok)
@@ -101,20 +134,35 @@ fn render(findings: &[Finding]) -> String {
                 let _ = writeln!(out, "  {}", f.message);
             });
     }
-    for (level, title) in [(Level::Warning, "Warnings"), (Level::Error, "Errors")] {
+    for (level, title, style) in [
+        (Level::Warning, "Warnings", Color::Warning),
+        (Level::Error, "Errors", Color::Error),
+    ] {
         let listed: Vec<_> = findings.iter().filter(|f| f.level == level).collect();
         if listed.is_empty() {
             continue;
         }
-        let _ = writeln!(out, "\n{title}");
-        out.push_str(&bullets(&listed));
+        let _ = writeln!(out, "\n{}", style.paint(color, title));
+        out.push_str(&bullets(&listed, color.then_some(style)));
+    }
+    if findings.iter().all(|f| f.level == Level::Ok) {
+        let _ = writeln!(
+            out,
+            "\n{}",
+            Color::Success.paint(color, "No warnings or errors.")
+        );
     }
     out
 }
 
-fn bullets(findings: &[&Finding]) -> String {
+fn bullets(findings: &[&Finding], style: Option<Color>) -> String {
     findings.iter().fold(String::new(), |mut out, f| {
-        let _ = writeln!(out, "  - {}: {}", f.section.title(), f.message);
+        let line = format!("  - {}: {}", f.section.title(), f.message);
+        let line = match style {
+            Some(style) => style.paint(true, &line),
+            None => line,
+        };
+        let _ = writeln!(out, "{line}");
         if let Some(next) = &f.next {
             let _ = writeln!(out, "    next: {next}");
         }
@@ -368,9 +416,8 @@ fn writable_dir(label: &str, path: &Path) -> Finding {
         Ok(_) => ok(
             Section::Config,
             format!(
-                "{label}: {} (will be created in {})",
-                path.display(),
-                existing.display()
+                "{label}: {} (not yet created; no action needed)",
+                path.display()
             ),
         ),
     }
@@ -806,7 +853,7 @@ fn checked(inputs: &Inputs, now: DateTime<Utc>) -> Result<AgentSpec> {
         _ => bail!(
             "preflight found {} problem(s):\n{}",
             errors.len(),
-            bullets(&errors).trim_end()
+            bullets(&errors, None).trim_end()
         ),
     }
 }
@@ -824,7 +871,7 @@ pub fn run(settings: &Settings, program: &Path) -> Result<()> {
         daemon::inspect,
         probe_core,
     );
-    print!("{}", render(&findings));
+    print!("{}", render(&findings, terminal_color(io::stdout())));
     match count(&findings, Level::Error) {
         0 => Ok(()),
         n => bail!("doctor found {n} error(s)"),
@@ -900,11 +947,28 @@ mod tests {
     }
 
     #[test]
+    fn report_styles_severities_only_when_color_is_enabled() {
+        let findings = [
+            warning(Section::Config, "Warning detail", "Review settings"),
+            error(Section::RightNow, "Error detail", "Read the log"),
+        ];
+        let plain = render(&findings, false);
+        assert!(!plain.contains('\x1b'), "{plain}");
+        let colored = render(&findings, true);
+        assert!(colored.contains("\x1b[1;36mConfig\x1b[0m"));
+        assert!(colored.contains("\x1b[33m  - Config: Warning detail\x1b[0m"));
+        assert!(colored.contains("\x1b[31m  - Right now: Error detail\x1b[0m"));
+        assert!(colored.contains("\x1b[0m\n    next: Read the log"));
+        let clean = render(&[ok(Section::Config, "Config is valid")], true);
+        assert!(clean.contains("\x1b[32mNo warnings or errors.\x1b[0m"));
+    }
+
+    #[test]
     fn valid_config_has_no_errors_and_hides_secrets() {
         let tmp = TempDir::new().unwrap();
         let findings = config_findings(&inputs(&tmp), now());
         assert_eq!(errors(&findings), Vec::<&str>::new());
-        let text = render(&findings);
+        let text = render(&findings, false);
         assert!(!text.contains(SECRET), "{text}");
         assert!(!text.contains("echo"), "{text}");
         assert!(text.contains("API_TOKEN"), "{text}");
@@ -912,7 +976,10 @@ mod tests {
             text.contains("line 1: next 2023-11-14T17:15:00-05:00"),
             "{text}"
         );
-        assert!(text.contains("will be created in"), "{text}");
+        assert!(
+            text.contains("(not yet created; no action needed)"),
+            "{text}"
+        );
         assert!(checked(&inputs(&tmp), now()).is_ok());
     }
 
@@ -931,7 +998,7 @@ mod tests {
         let errs = errors(&findings);
         assert_eq!(errs.len(), 4, "{errs:?}");
         assert!(errs[0].contains("line 1") && errs[0].contains("minute field"));
-        assert!(!render(&findings).contains(SECRET));
+        assert!(!render(&findings, false).contains(SECRET));
         let message = format!("{:#}", checked(&i, now()).err().unwrap());
         assert!(
             message.contains("4 problem(s)") && message.contains("next:"),
@@ -982,7 +1049,7 @@ mod tests {
         let errs = errors(&findings);
         assert_eq!(errs.len(), 5, "{errs:?}");
         assert!(errs.iter().any(|m| m.contains("HC_SESSION")));
-        let text = render(&findings);
+        let text = render(&findings, false);
         assert!(!text.contains(SECRET) && !text.contains("t9"), "{text}");
         assert!(errors(&service_env(&env(home), home, &BTreeMap::new())).is_empty());
     }
@@ -1169,7 +1236,7 @@ mod tests {
             },
         );
         assert_eq!(errors(&findings), vec!["scheduler failed"]);
-        let text = render(&findings);
+        let text = render(&findings, false);
         let (main, problems) = text.split_once("\nErrors").unwrap();
         assert!(
             main.contains("Next login") && main.contains("plist ok"),

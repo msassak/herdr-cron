@@ -127,6 +127,8 @@ fn doctor_reports_missing_agent_without_starting_core_or_creating_files() -> any
     assert!(!result.status.success(), "{result:?}");
     let report = String::from_utf8(result.stdout)?;
     assert!(report.contains("LaunchAgent not installed"), "{report}");
+    assert!(!report.contains('\x1b'));
+    assert!(!result.stderr.contains(&0x1b));
     assert!(!report.contains("this-command-must-stay-private"));
     assert!(!home.path().join("hc-ran").exists());
     assert!(!home.path().join(".local/state").exists());
