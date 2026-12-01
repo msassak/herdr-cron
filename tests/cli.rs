@@ -30,6 +30,17 @@ fn init_creates_a_working_schedule_in_the_xdg_config_directory() -> anyhow::Resu
     };
     let result = init()?;
     assert!(result.status.success(), "{result:?}");
+    let report = String::from_utf8(result.stdout)?;
+    assert!(
+        report.contains("Next: preview the schedule with `herdr-cron check`."),
+        "{report}"
+    );
+    let then = if cfg!(target_os = "macos") {
+        "herdr-cron daemon install"
+    } else {
+        "herdr-cron serve"
+    };
+    assert!(report.contains(then), "{report}");
     let config = dir.join("config.toml");
     let crontab = dir.join("crontab");
     assert!(config.is_file());
@@ -206,6 +217,26 @@ fn history_does_not_need_a_crontab_or_timezone() -> anyhow::Result<()> {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn daemon_restart_keeps_the_scheduler_when_the_crontab_is_invalid() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let config = home.path().join(".config/herdr-cron");
+    fs::create_dir_all(&config)?;
+    fs::write(config.join("crontab"), "61 * * * * echo invalid\n")?;
+    let result = cli(home.path())
+        .env("TZ", "UTC")
+        .args(["daemon", "restart"])
+        .output()?;
+    assert!(!result.status.success(), "{result:?}");
+    let error = String::from_utf8(result.stderr)?;
+    assert!(
+        error.contains("not restarted") && error.contains("line 1: minute field"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn doctor_reports_missing_agent_without_starting_core_or_creating_files() -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -227,6 +258,8 @@ fn doctor_reports_missing_agent_without_starting_core_or_creating_files() -> any
     assert!(!result.status.success(), "{result:?}");
     let report = String::from_utf8(result.stdout)?;
     assert!(report.contains("LaunchAgent not installed"), "{report}");
+    // Test binaries live in Cargo's target directory.
+    assert!(report.contains("build output"), "{report}");
     assert!(!report.contains('\x1b'));
     assert!(!result.stderr.contains(&0x1b));
     assert!(!report.contains("this-command-must-stay-private"));

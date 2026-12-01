@@ -65,7 +65,7 @@ Uninstall: `herdr-cron daemon uninstall`, then delete `~/.local/bin/herdr-cron`.
 
 ## Changes
 
-1. **`mise run install`:** run `cargo install --locked --path . --root ~/.local`. Print a warning if `~/.local/bin` is not on `PATH`.
+1. **`mise run install`:** build the release binary, copy it to a temporary file in `~/.local/bin`, then rename it to `herdr-cron`. Renaming replaces the file in one step, so a running scheduler keeps the old file until restart. Avoid `cargo install`, which leaves `.crates.toml` and `.crates2.json` in `~/.local`. Print a warning if `~/.local/bin` is not on `PATH`.
 2. **`herdr-cron daemon restart`:** restart the loaded agent with `launchctl kickstart -k`. Apply the same ownership checks as install and uninstall. Never restart a foreign service. If the agent is not loaded, say so and suggest `daemon install`.
 3. **Stable executable path:** `daemon install` refuses to run from a Cargo `target/` directory and tells the user to run `mise run install` first.
 4. **Next steps in output:**
@@ -77,7 +77,8 @@ Uninstall: `herdr-cron daemon uninstall`, then delete `~/.local/bin/herdr-cron`.
    - Link to `hc` installation.
    - Move manual `serve` to a section for Linux and testing.
    - Keep settings, crontab rules, and recovery details after the quick start.
-6. **Tests:**
+6. **`mise run uninstall`:** for development and testing, remove the LaunchAgent (with `daemon uninstall`), then delete the binary and the default config, state, and log directories. Ask first unless `--yes` is given. Report, but don't delete, paths set in `config.toml`.
+7. **Tests:**
    - Unit tests for `daemon restart` with mocked launchctl: loaded, not loaded, foreign, and no GUI session.
    - Unit tests for rejecting a `target/` path.
    - A CLI test for the `init` → `check` → `doctor` next-step messages.

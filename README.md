@@ -4,53 +4,104 @@ User-level cron that plays nice with herdr core. herdr-cron runs scheduled comma
 It's a standalone supervisor built on top of hc and outside of system cron, optimized for herdr use cases including
 waking agents to perform specific tasks.
 
-## Get started
+## Quick start (macOS)
 
-Requires macOS or Linux, `hc` on `PATH`, and a Rust toolchain and C compiler to build (SQLite is bundled). Tested with `hc` 0.1.22.
+You need:
+
+- A macOS desktop login. SSH-only logins don't start the scheduler.
+- Herdr Core and `hc` ([download](https://herdr.dev/download/)). Check that `hc --version` works. Tested with `hc` 0.1.22.
+- [mise](https://mise.jdx.dev) and a C compiler (Xcode Command Line Tools). SQLite is bundled.
+
+1. **Install**
+
+   ```sh
+   git clone https://github.com/msassak/herdr-cron && cd herdr-cron
+   mise install
+   mise run install        # installs to ~/.local/bin
+   herdr-cron --version
+   ```
+
+   If `herdr-cron` is not found, add `~/.local/bin` to `PATH` in your shell profile.
+
+2. **Create a test schedule**
+
+   ```sh
+   herdr-cron init         # writes config.toml and a Hello world crontab
+   herdr-cron check        # shows when it runs next
+   ```
+
+   `init` writes to `~/.config/herdr-cron/` (or `$XDG_CONFIG_HOME/herdr-cron/`). If either file already exists, it leaves both alone.
+
+3. **Start it at login**
+
+   ```sh
+   herdr-cron daemon install
+   herdr-cron doctor       # expect no errors
+   ```
+
+   This installs a LaunchAgent that runs while you're logged in at the macOS desktop. You don't need an open terminal or Herdr.app.
+
+4. **Confirm the first run.** After the time shown by `check` (up to 5 minutes):
+
+   ```sh
+   herdr-cron history --limit 1   # "succeeded" with "Hello world" output
+   ```
+
+5. **Add your own jobs.** Edit `~/.config/herdr-cron/crontab`, then:
+
+   ```sh
+   herdr-cron check
+   herdr-cron daemon restart
+   ```
+
+   `daemon restart` checks the crontab first. If it has errors, the running scheduler is left alone.
+
+## Daily use
+
+| Task | Command |
+|---|---|
+| Recent runs and output | `herdr-cron history` |
+| Scheduler log | `tail -f ~/Library/Logs/herdr-cron/daemon.log` |
+| Watch a running job | `hc attach <terminal>` (Ctrl+\ detaches) |
+| Apply crontab or settings changes | `herdr-cron daemon restart` |
+| Health check | `herdr-cron doctor` |
+
+`doctor` checks your settings, whether the agent starts at login, and whether it is running now. It suggests fixes without changing anything. It uses color in a terminal; set `NO_COLOR=1` for plain text.
+
+## Upgrade
 
 ```sh
-mise install
-mise exec -- cargo install --locked --path .
+git pull
+mise run install
+herdr-cron daemon restart
 ```
+
+## Uninstall
 
 ```sh
-herdr-cron init
-herdr-cron check
+herdr-cron daemon uninstall
+rm ~/.local/bin/herdr-cron
 ```
 
-`init` creates `config.toml` and a crontab that echoes "Hello world" every five minutes in `~/.config/herdr-cron/` (or `$XDG_CONFIG_HOME/herdr-cron/`). If either file already exists, it leaves both alone. It does not start the scheduler. Edit the crontab to set your own schedule.
+`daemon uninstall` stops and removes the agent but keeps your config, run history, and logs.
 
-For a manual run, use `herdr-cron serve`. Both `check` and `serve` also accept an explicit crontab path. To attach to the supervisor itself, start it in an `hc` terminal:
+To remove everything, including your crontab, run `mise run uninstall` from the repository. It lists what it will delete and asks first; `mise run uninstall --yes` skips the question. It deletes `~/.local/bin/herdr-cron`, `~/.config/herdr-cron`, `~/.local/state/herdr-cron`, and `~/Library/Logs/herdr-cron`. Paths set in `config.toml` are only reported.
+
+## Linux and manual runs
+
+On Linux, there is no login service. Install and create a schedule as above, then run the scheduler yourself. To be able to attach to it, start it in an `hc` terminal:
 
 ```sh
-hc run --bg --no-parent --name herdr-cron -- \
-  herdr-cron serve "$HOME/.config/herdr-cron/crontab"
+hc run --bg --no-parent --name herdr-cron -- herdr-cron serve
 ```
 
-`serve` stays in the foreground and reads the file once. Restart it to apply changes. Jobs already started survive a supervisor exit. `hc --keep` does not rerun programs.
+`serve` stays in the foreground and reads the crontab once. Restart it to apply changes. Jobs already started survive a supervisor exit. `hc --keep` does not rerun programs. Both `check` and `serve` also accept an explicit crontab path.
 
-## Start at macOS login
+On macOS, use manual `serve` only for testing, and stop the LaunchAgent first with `herdr-cron daemon uninstall`. Only one scheduler can use a state directory at a time.
 
-From your regular user account, with any manual `serve` stopped:
+## Settings
 
-```sh
-herdr-cron daemon install
-herdr-cron doctor
-```
-
-This installs a LaunchAgent that runs while you're logged into the macOS desktop. You don't need an open terminal or Herdr.app. SSH-only login doesn't start it. `doctor` checks your settings, reports whether the agent is enabled for login and whether it is running now, and suggests fixes without changing anything. It uses color in a terminal; set `NO_COLOR=1` for plain text.
-
-Supervisor logs are in `~/Library/Logs/herdr-cron/daemon.log`. Use `herdr-cron history` for job output. After editing the crontab, restart the loaded agent:
-
-```sh
-launchctl kickstart -k "gui/$(id -u)/com.github.msassak.herdr-cron"
-```
-
-If you change the `hc` executable, login environment, or Core target, run `herdr-cron daemon install` again to refresh the agent. An unchanged install leaves a running scheduler alone. `herdr-cron daemon uninstall` stops and removes the agent but keeps your config, logs, and run history.
-
-### Optional settings
-
-In the same config directory as the default crontab, add `config.toml` to customize any of these settings:
+`config.toml`, next to the crontab, can set any of these:
 
 ```toml
 crontab = "crontab"                 # Default: the sibling crontab file
@@ -63,6 +114,8 @@ hc = "/absolute/path/to/hc"        # Default: find hc on PATH
 Relative paths in the file resolve from its directory. Set `hc_session` or `hc_socket` to use a non-default Core. Settings take precedence over environment defaults (`HERDR_CRON_HC`, `HC_SESSION`, `HC_SOCKET`, and `TZ`). Explicit manual CLI options take precedence over the file.
 
 The LaunchAgent uses the resolved `hc` path, your home, and the relevant XDG and Core settings. It doesn't activate mise or read a shell profile. If the scheduler starts Core, jobs may get only the `hc` directory and standard macOS directories on `PATH`. Use absolute tool paths or set `PATH` in your job scripts.
+
+`daemon restart` applies changes to the crontab and `config.toml`. The LaunchAgent also records the `hc` path and Core settings. If `doctor` reports that the LaunchAgent does not match your settings (for example, after changing `hc`, `hc_session`, or `hc_socket`), run `herdr-cron daemon install` again. An unchanged install leaves a running scheduler alone. Run `daemon install` from the installed copy in `~/.local/bin`, not from a build directory.
 
 ## Crontab rules
 
@@ -79,19 +132,14 @@ The LaunchAgent uses the resolved `hc` path, your home, and the relevant XDG and
 - Supervisor logs go to stderr and prefix each line with a UTC timestamp, `herdr-cron`, and a level. Run messages show the command, scheduled time (UTC), terminal ID, and exit status. Job output stays in `history`. For manual `serve`, set `RUST_LOG` to change the default level (`info`).
 - `history` shows the terminal ID, exit result and output tail (up to 1,000 scrollback lines plus the screen, capped at 64 KiB). It is not a raw stdout/stderr log. The supervisor removes finished terminals only after saving the result. Run history is not automatically pruned.
 
-## Local builds
+## Development
 
 ```sh
 mise run build          # target/debug/herdr-cron
 mise run build-release  # target/release/herdr-cron
-```
-
-## Tests
-
-```sh
-mise run tests       # Unit and CLI tests
-mise run tests-e2e   # Real Core test
-mise run tests-all   # Both
+mise run tests          # Unit and CLI tests
+mise run tests-e2e      # Real Core test
+mise run tests-all      # Both
 ```
 
 The real Core test creates and stops its own instance with a private socket and scratch state.

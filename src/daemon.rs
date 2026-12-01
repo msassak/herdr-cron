@@ -33,6 +33,8 @@ const LOG_FILE_MODE: u32 = 0o600;
 /// Polls of launchd while waiting for a bootout or a start to settle.
 const SETTLE_POLLS: u32 = 20;
 const SETTLE_PAUSE: Duration = Duration::from_millis(250);
+/// First line of a cache directory tag, which Cargo writes into its build output directory.
+const CACHEDIR_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentSpec {
@@ -105,6 +107,29 @@ pub enum Runtime {
 /// alone; reloads (restarts) it when the plist changed.
 pub fn install(spec: &AgentSpec) -> Result<bool> {
     install_with(&System, login_uid()?, spec)
+}
+
+/// Restarts the loaded agent so `serve` rereads the crontab and settings. Returns after launchd
+/// reports a new process running. Never touches a service herdr-cron does not manage.
+pub fn restart(home: &Path) -> Result<()> {
+    restart_with(&System, login_uid()?, home)
+}
+
+/// The build output directory (such as Cargo's `target/`) that holds `program`, if any. A rebuild
+/// or `cargo clean` can replace or delete files there, so the agent must not run from it.
+pub fn build_output_dir(program: &Path) -> Option<PathBuf> {
+    let tagged = |dir: &Path| {
+        fs::read(dir.join("CACHEDIR.TAG")).is_ok_and(|tag| tag.starts_with(CACHEDIR_SIGNATURE))
+    };
+    [Some(program.to_path_buf()), program.canonicalize().ok()]
+        .into_iter()
+        .flatten()
+        .find_map(|path| {
+            path.ancestors()
+                .skip(1)
+                .find(|dir| tagged(dir))
+                .map(Path::to_path_buf)
+        })
 }
 
 /// Stops (bootout) and removes the managed agent. Returns false when there was nothing to remove.
@@ -841,6 +866,13 @@ fn runtime_of(loaded: &Loaded, log: &Path) -> (Runtime, Vec<String>) {
 fn install_with(launchd: &impl Launchd, uid: u32, spec: &AgentSpec) -> Result<bool> {
     let definition = define(spec)?;
     check_program(&spec.program)?;
+    if let Some(dir) = build_output_dir(&spec.program) {
+        bail!(
+            "{} is in build output {}; the next build or `cargo clean` would break the LaunchAgent. Run `mise run install`, then run `herdr-cron daemon install` from ~/.local/bin",
+            spec.program.display(),
+            dir.display()
+        );
+    }
     let wanted = render(&definition)?;
     let plist = spec.plist_path();
     let disk = read_disk(&plist, uid).with_context(|| format!("inspect {}", plist.display()))?;
@@ -907,7 +939,7 @@ fn install_with(launchd: &impl Launchd, uid: u32, spec: &AgentSpec) -> Result<bo
         }
         _ => bootstrap(launchd, uid, &plist)?,
     }
-    verify_running(launchd, uid, &plist, &spec.log_path())
+    verify_running(launchd, uid, &plist, &spec.log_path(), Start::Fresh)
 }
 
 /// No desktop session: the plist loads at the next desktop login unless an override disables it.
@@ -971,8 +1003,23 @@ fn bootstrap(launchd: &impl Launchd, uid: u32, plist: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Waits briefly for the process to run. A loaded but failed or idle service is an error.
-fn verify_running(launchd: &impl Launchd, uid: u32, plist: &Path, log: &Path) -> Result<bool> {
+#[derive(Clone, Copy)]
+enum Start<'a> {
+    /// A newly started service: a failed state is final.
+    Fresh,
+    /// A restart replacing the process with this pid. launchd can report the old process until
+    /// the new one runs, so neither its pid nor a stopped or failed state is final.
+    Replacing(Option<&'a str>),
+}
+
+/// Waits briefly for the process to run.
+fn verify_running(
+    launchd: &impl Launchd,
+    uid: u32,
+    plist: &Path,
+    log: &Path,
+    start: Start<'_>,
+) -> Result<bool> {
     let mut last = String::new();
     for attempt in 0..SETTLE_POLLS {
         if attempt > 0 {
@@ -982,9 +1029,14 @@ fn verify_running(launchd: &impl Launchd, uid: u32, plist: &Path, log: &Path) ->
             Service::Loaded(loaded) => {
                 ensure_ours(&loaded, plist, uid)?;
                 let (runtime, detail) = runtime_of(&loaded, log);
-                match runtime {
-                    Runtime::Running => return Ok(true),
-                    Runtime::Failed => bail!(
+                match (runtime, start) {
+                    (Runtime::Running, Start::Replacing(Some(old)))
+                        if loaded.pid.as_deref() == Some(old) =>
+                    {
+                        last = "the previous process has not exited yet".into();
+                    }
+                    (Runtime::Running, _) => return Ok(true),
+                    (Runtime::Failed, Start::Fresh) => bail!(
                         "{} was loaded but is not running: {}",
                         target(uid),
                         detail.join("; ")
@@ -1006,6 +1058,55 @@ fn verify_running(launchd: &impl Launchd, uid: u32, plist: &Path, log: &Path) ->
         target(uid),
         log.display()
     )
+}
+
+// ---------------------------------------------------------------------------------------------
+// Restart
+
+fn restart_with(launchd: &impl Launchd, uid: u32, home: &Path) -> Result<()> {
+    let plist = plist_path(home);
+    let log = log_path(home);
+    let disk = read_disk(&plist, uid).with_context(|| format!("inspect {}", plist.display()))?;
+    if let Disk::Foreign(why) = &disk {
+        bail!(
+            "refusing to restart {}: {} is not managed by herdr-cron ({why})",
+            target(uid),
+            plist.display()
+        );
+    }
+    let previous = match query(launchd, uid) {
+        Service::Loaded(loaded) => {
+            ensure_ours(&loaded, &plist, uid)?;
+            ensure_owned_disk(&disk, &plist, uid)?;
+            loaded.pid
+        }
+        Service::NotLoaded => {
+            bail!("the scheduler is not loaded; run `herdr-cron daemon install` to start it")
+        }
+        Service::NoGui => bail!(
+            "uid {uid} has no desktop login session; the agent starts at the next desktop login"
+        ),
+        Service::Unknown(why) => bail!(
+            "cannot tell whether {} is loaded ({why}); nothing was restarted",
+            target(uid)
+        ),
+    };
+    let reply = launchctl(launchd, &["kickstart".into(), "-k".into(), target(uid)])?;
+    ensure!(
+        reply.success(),
+        "`launchctl kickstart -k {}` failed ({}); see {}",
+        target(uid),
+        reply.summary(),
+        log.display()
+    );
+    verify_running(
+        launchd,
+        uid,
+        &plist,
+        &log,
+        Start::Replacing(previous.as_deref()),
+    )?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1889,6 +1990,130 @@ mod tests {
                 .to_string()
                 .contains("not an executable")
         );
+    }
+
+    #[test]
+    fn build_output_is_found_through_the_path_or_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let target = root.join("repo/target");
+        let built = target.join("release/herdr-cron");
+        fs::create_dir_all(built.parent().unwrap()).unwrap();
+        fs::write(&built, "").unwrap();
+        assert_eq!(build_output_dir(&built), None, "untagged directory");
+        fs::write(target.join("CACHEDIR.TAG"), "Signature: wrong\n").unwrap();
+        assert_eq!(build_output_dir(&built), None, "wrong signature");
+        fs::write(
+            target.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n# created by cargo\n",
+        )
+        .unwrap();
+        assert_eq!(build_output_dir(&built), Some(target.clone()));
+        let link = root.join("bin/herdr-cron");
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&built, &link).unwrap();
+        assert_eq!(build_output_dir(&link), Some(target));
+        assert_eq!(build_output_dir(&root.join("bin/other")), None);
+    }
+
+    #[test]
+    fn install_refuses_a_program_in_build_output_before_calling_launchctl() {
+        let mut env = Env::new();
+        let target = env.spec.home.join("repo/target");
+        let program = target.join("debug/herdr-cron");
+        fs::create_dir_all(program.parent().unwrap()).unwrap();
+        fs::copy(&env.spec.program, &program).unwrap();
+        fs::write(
+            target.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        env.spec.program = program;
+        let error = env.install(vec![]).unwrap_err().to_string();
+        assert!(error.contains("mise run install"), "{error}");
+        assert!(!env.plist().exists());
+        assert!(!env.spec.log_path().exists());
+    }
+
+    // -- restart flows
+
+    fn restart(env: &Env, steps: Vec<(String, Reply)>) -> Result<()> {
+        let fake = Fake::new(steps);
+        let result = restart_with(&fake, env.uid, &env.spec.home);
+        fake.done();
+        result
+    }
+
+    #[test]
+    fn restart_waits_for_a_new_process() {
+        let env = Env::new();
+        env.write_current();
+        let old = env.print("running", "\tpid = 9\n");
+        restart(
+            &env,
+            vec![
+                step("print $T", old.clone()),
+                step("kickstart -k $T", ok()),
+                step("print $T", old),
+                step(
+                    "print $T",
+                    env.print(
+                        "not running",
+                        "\tlast terminating signal = Terminated: 15\n",
+                    ),
+                ),
+                step("print $T", env.print("running", "\tpid = 10\n")),
+            ],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn restart_reports_a_new_process_that_keeps_failing() {
+        let env = Env::new();
+        env.write_current();
+        let failed = env.print("spawn scheduled", "\tlast exit code = 1\n");
+        let steps = [
+            step("print $T", env.print("running", "\tpid = 9\n")),
+            step("kickstart -k $T", ok()),
+        ]
+        .into_iter()
+        .chain((0..SETTLE_POLLS).map(|_| step("print $T", failed.clone())))
+        .collect();
+        let error = restart(&env, steps).unwrap_err().to_string();
+        assert!(
+            error.contains("exited with 1") && error.contains("daemon.log"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn restart_never_touches_an_absent_foreign_or_uncertain_service() {
+        let env = Env::new();
+        let expect = |steps, text: &str| {
+            let error = restart(&env, steps).unwrap_err().to_string();
+            assert!(error.contains(text), "{error}");
+        };
+        expect(vec![step("print $T", not_loaded())], "daemon install");
+        expect(vec![step("print $T", no_gui())], "next desktop login");
+        expect(
+            vec![step("print $T", env.print("running", ""))],
+            "no managed plist",
+        );
+        env.write_current();
+        expect(
+            vec![step("print $T", reply(1, "", "?"))],
+            "nothing was restarted",
+        );
+        let other = printed(
+            Path::new("/Library/LaunchAgents/other.plist"),
+            &env.spec.program,
+            "running",
+            "",
+        );
+        expect(vec![step("print $T", other)], "left untouched");
+        fs::write(env.plist(), "hand edited").unwrap();
+        expect(vec![], "refusing to restart");
     }
 
     // -- uninstall flows

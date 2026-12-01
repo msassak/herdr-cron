@@ -237,6 +237,16 @@ fn config_findings(inputs: &Inputs, now: DateTime<Utc>) -> Vec<Finding> {
             .map(|dir| writable_dir("LaunchAgents directory", dir)),
     );
     findings.push(executable("herdr-cron executable", &inputs.program));
+    if let Some(dir) = daemon::build_output_dir(&inputs.program) {
+        findings.push(warning(
+            Section::Config,
+            format!(
+                "herdr-cron executable is in build output {}; the LaunchAgent must not run from there",
+                dir.display()
+            ),
+            "run `mise run install`, then use the `herdr-cron` in ~/.local/bin",
+        ));
+    }
     findings.push(match &inputs.hc {
         Ok(hc) => executable("hc executable", hc),
         Err(e) => error(
@@ -804,6 +814,25 @@ fn core_finding(probe: CoreProbe, runtime: Runtime) -> Finding {
     }
 }
 
+/// When the earliest job is due, so the user knows when to look at `history`.
+fn next_run(inputs: &Inputs, now: DateTime<Utc>) -> Option<Finding> {
+    let zone = inputs.timezone;
+    let (time, line) = inputs
+        .jobs
+        .as_ref()
+        .ok()?
+        .iter()
+        .filter_map(|job| Some((job.next_after(now, zone)?, job.line)))
+        .min()?;
+    Some(ok(
+        Section::RightNow,
+        format!(
+            "next run due {} (crontab line {line}); afterwards, check `herdr-cron history`",
+            time.with_timezone(&zone).to_rfc3339()
+        ),
+    ))
+}
+
 fn diagnose(
     inputs: &Inputs,
     now: DateTime<Utc>,
@@ -832,6 +861,9 @@ fn diagnose(
         inspection.startup,
         &inputs.log,
     ));
+    if inspection.runtime == Runtime::Running {
+        findings.extend(next_run(inputs, now));
+    }
     findings.extend(
         inspection
             .runtime_detail
@@ -1217,6 +1249,55 @@ mod tests {
             core_finding(CoreProbe::Denied("/s".into()), Runtime::Stopped).level,
             Level::Error
         );
+    }
+
+    #[test]
+    fn running_scheduler_reports_the_next_run() {
+        let tmp = TempDir::new().unwrap();
+        let i = inputs(&tmp);
+        let report = |runtime| {
+            let findings = diagnose(
+                &i,
+                now(),
+                |_| inspection(Startup::Enabled, runtime),
+                |_| CoreProbe::Ready {
+                    socket: "/s".into(),
+                    version: None,
+                },
+            );
+            render(&findings, false)
+        };
+        let text = report(Runtime::Running);
+        assert!(
+            text.contains("next run due 2023-11-14T17:15:00-05:00 (crontab line 1)")
+                && text.contains("herdr-cron history"),
+            "{text}"
+        );
+        assert!(!report(Runtime::NoGui).contains("next run due"));
+    }
+
+    #[test]
+    fn build_output_executable_warns_without_blocking_preflight() {
+        let tmp = TempDir::new().unwrap();
+        let mut i = inputs(&tmp);
+        let target = tmp.path().join("target");
+        let program = target.join("debug/herdr-cron");
+        fs::create_dir_all(program.parent().unwrap()).unwrap();
+        fs::copy(&i.program, &program).unwrap();
+        fs::write(
+            target.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        i.program = program;
+        let findings = config_findings(&i, now());
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.level == Level::Warning && f.message.contains("build output")),
+            "{findings:?}"
+        );
+        assert!(checked(&i, now()).is_ok());
     }
 
     #[test]

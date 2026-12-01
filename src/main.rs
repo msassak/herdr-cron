@@ -72,6 +72,8 @@ enum Command {
 enum DaemonAction {
     /// Install and start the LaunchAgent. At later logins, launchd starts it.
     Install,
+    /// Restart the scheduler so it rereads the crontab and settings.
+    Restart,
     /// Remove the LaunchAgent, keeping config, logs, and history.
     Uninstall,
 }
@@ -161,10 +163,16 @@ fn run(cli: Cli) -> Result<()> {
             config::Init::Created { config, crontab } => {
                 println!("Created {}", config.display());
                 println!("Created {}", crontab.display());
-                println!("Run `herdr-cron check` to preview the schedule.");
+                println!("Next: preview the schedule with `herdr-cron check`.");
+                if cfg!(target_os = "macos") {
+                    println!("Then start it at login with `herdr-cron daemon install`.");
+                } else {
+                    println!("Then run it with `herdr-cron serve`.");
+                }
             }
             config::Init::Existing(path) => {
                 println!("{} already exists. No files changed.", path.display());
+                println!("Next: preview the schedule with `herdr-cron check`.");
             }
         },
         Command::Check { crontab, next } => {
@@ -222,13 +230,27 @@ fn run(cli: Cli) -> Result<()> {
             let spec = doctor::preflight(&settings, &program)?;
             let loaded = daemon::install(&spec)?;
             if loaded {
-                println!("LaunchAgent loaded. Run `herdr-cron doctor` to check it.");
+                println!("LaunchAgent loaded. The scheduler is running.");
+                println!("Next: check it with `herdr-cron doctor`.");
             } else {
+                println!("LaunchAgent installed for the next desktop login.");
                 println!(
-                    "LaunchAgent installed for the next desktop login. Run `herdr-cron doctor` after logging in."
+                    "Next: after you log in at the desktop, check it with `herdr-cron doctor`."
                 );
             }
             println!("Daemon log: {}", spec.log_path().display());
+        }
+        #[cfg(target_os = "macos")]
+        Command::Daemon {
+            action: DaemonAction::Restart,
+        } => {
+            // Keep the running scheduler if the new crontab would stop it from starting.
+            let settings = login_settings(cli.state_dir, cli.timezone)?;
+            settings
+                .jobs()
+                .context("crontab has errors; the running scheduler was not restarted")?;
+            daemon::restart(&settings.home)?;
+            println!("Scheduler restarted with the current crontab.");
         }
         #[cfg(target_os = "macos")]
         Command::Daemon {

@@ -9,6 +9,14 @@ run = "cargo build --locked"
 description = "Build the release executable"
 run = "cargo build --release --locked"
 
+[tasks.install]
+description = "Install herdr-cron to ~/.local/bin"
+run = "scripts/install.sh"
+
+[tasks.uninstall]
+description = "Remove herdr-cron, its LaunchAgent, config, run history, and logs"
+run = "scripts/uninstall.sh"
+
 [tasks.tests]
 description = "Run unit and CLI tests"
 run = "cargo test --locked"
