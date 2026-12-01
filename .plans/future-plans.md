@@ -4,6 +4,8 @@ Notes for work after the [MVP](herdr-cron.md).
 
 ## Write a complete README
 
+Start with the [onboarding and installation plan](onboarding.md).
+
 - **Installation:** Walk through installing Herdr Core and `hc`, setting up Rust with mise, installing `herdr-cron`, and verifying it is on `PATH`.
 - **Getting started:** Create a crontab, preview the next run with `check`, start `serve`, attach to a job, and inspect its result with `history`.
 - **How it works:** Explain what `herdr-cron` owns versus what Core owns, where state lives, how overlap and missed runs work, and what restart recovery can and cannot guarantee.
