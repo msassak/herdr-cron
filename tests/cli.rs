@@ -18,6 +18,84 @@ fn cli(home: &Path) -> Command {
 }
 
 #[test]
+fn init_creates_a_working_schedule_in_the_xdg_config_directory() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let xdg = home.path().join("config");
+    let dir = xdg.join("herdr-cron");
+    let init = || {
+        cli(home.path())
+            .env("XDG_CONFIG_HOME", &xdg)
+            .arg("init")
+            .output()
+    };
+    let result = init()?;
+    assert!(result.status.success(), "{result:?}");
+    let config = dir.join("config.toml");
+    let crontab = dir.join("crontab");
+    assert!(config.is_file());
+    assert_eq!(
+        fs::read_to_string(&crontab)?,
+        "*/5 * * * * echo \"Hello world\"\n"
+    );
+    assert!(!home.path().join(".config").exists());
+    assert!(!home.path().join(".local/state").exists());
+
+    let check = cli(home.path())
+        .env("XDG_CONFIG_HOME", &xdg)
+        .args(["check", "--timezone", "UTC", "--next", "1"])
+        .output()?;
+    assert!(check.status.success(), "{check:?}");
+    let report = String::from_utf8(check.stdout)?;
+    assert!(report.contains("echo \"Hello world\""));
+    let next = chrono::DateTime::parse_from_rfc3339(report.lines().last().unwrap().trim())?;
+    assert_eq!(next.timestamp() % 300, 0);
+
+    fs::write(&config, "# custom config\n")?;
+    fs::write(&crontab, "# custom crontab\n")?;
+    let result = init()?;
+    assert!(result.status.success(), "{result:?}");
+    let report = String::from_utf8(result.stdout)?;
+    assert!(report.contains("No files changed."), "{report}");
+    assert_eq!(fs::read_to_string(config)?, "# custom config\n");
+    assert_eq!(fs::read_to_string(crontab)?, "# custom crontab\n");
+    Ok(())
+}
+
+#[test]
+fn init_leaves_both_paths_alone_if_either_exists() -> anyhow::Result<()> {
+    for (existing, missing) in [("config.toml", "crontab"), ("crontab", "config.toml")] {
+        let home = tempfile::tempdir()?;
+        let dir = home.path().join(".config/herdr-cron");
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join(existing), "existing contents\n")?;
+        let result = cli(home.path()).arg("init").output()?;
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(
+            fs::read_to_string(dir.join(existing))?,
+            "existing contents\n"
+        );
+        assert!(!dir.join(missing).exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn init_does_not_follow_a_dangling_symlink() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path().join(".config/herdr-cron");
+    fs::create_dir_all(&dir)?;
+    let target = home.path().join("missing");
+    let crontab = dir.join("crontab");
+    std::os::unix::fs::symlink(&target, &crontab)?;
+    let result = cli(home.path()).arg("init").output()?;
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(fs::read_link(crontab)?, target);
+    assert!(!target.exists());
+    assert!(!dir.join("config.toml").exists());
+    Ok(())
+}
+
+#[test]
 fn check_lists_upcoming_runs_in_selected_zone() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let crontab = dir.path().join("crontab");

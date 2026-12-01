@@ -13,19 +13,12 @@ mise install
 mise exec -- cargo install --locked --path .
 ```
 
-Create `~/.config/herdr-cron/` (or `$XDG_CONFIG_HOME/herdr-cron/`) and write a file named `crontab` in it:
-
-```cron
-# Run a backup on weekdays at 08:30
-30 8 * * MON-FRI cd "$HOME/Work/my-repo" && ./backup
-# Check services every 15 minutes
-*/15 * * * * "$HOME/.local/bin/check-services"
-```
-
 ```sh
+herdr-cron init
 herdr-cron check
-herdr-cron history --limit 10
 ```
+
+`init` creates `config.toml` and a crontab that echoes "Hello world" every five minutes in `~/.config/herdr-cron/` (or `$XDG_CONFIG_HOME/herdr-cron/`). If either file already exists, it leaves both alone. It does not start the scheduler. Edit the crontab to set your own schedule.
 
 For a manual run, use `herdr-cron serve`. Both `check` and `serve` also accept an explicit crontab path. To attach to the supervisor itself, start it in an `hc` terminal:
 

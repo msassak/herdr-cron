@@ -11,7 +11,8 @@ use std::{
     collections::BTreeMap,
     env,
     ffi::{OsStr, OsString},
-    fs, io,
+    fs,
+    io::{self, Write as _},
     ops::Range,
     os::unix::fs::PermissionsExt,
     path::{Component, Path, PathBuf},
@@ -21,6 +22,13 @@ const APP: &str = "herdr-cron";
 const CONFIG_FILE: &str = "config.toml";
 const CRONTAB_FILE: &str = "crontab";
 const DEFAULT_HC: &str = "hc";
+const STARTER_CONFIG: &str = r#"# herdr-cron settings. Relative paths are resolved from this directory.
+crontab = "crontab"
+
+# Uncomment to set a fixed timezone.
+# timezone = "America/New_York"
+"#;
+const STARTER_CRONTAB: &str = "*/5 * * * * echo \"Hello world\"\n";
 /// launchd's own default `PATH`; the service gets this plus the `hc` directory.
 const BASE_PATH: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
 /// hc 0.1.22 locates its Core under these; the service must see the same ones
@@ -229,6 +237,43 @@ fn config_path(environment: &Environment, home: &Path) -> PathBuf {
         .unwrap_or_else(|| home.join(".config"))
         .join(APP)
         .join(CONFIG_FILE)
+}
+
+pub enum Init {
+    Created { config: PathBuf, crontab: PathBuf },
+    Existing(PathBuf),
+}
+
+pub fn init() -> Result<Init> {
+    let environment = Environment::capture();
+    let config = config_path(&environment, &home(&environment)?);
+    let dir = config.parent().context("config path has no parent")?;
+    let crontab = dir.join(CRONTAB_FILE);
+    for path in [&config, &crontab] {
+        match path.symlink_metadata() {
+            Ok(_) => return Ok(Init::Existing(path.clone())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).with_context(|| format!("inspect {}", path.display())),
+        }
+    }
+    fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+
+    // Create exclusively so concurrent init calls can't overwrite either file.
+    let mut settings = match fs::File::create_new(&config) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            return Ok(Init::Existing(config));
+        }
+        result => result.with_context(|| format!("create {}", config.display()))?,
+    };
+    settings
+        .write_all(STARTER_CONFIG.as_bytes())
+        .with_context(|| format!("write {}", config.display()))?;
+    let mut schedule =
+        fs::File::create_new(&crontab).with_context(|| format!("create {}", crontab.display()))?;
+    schedule
+        .write_all(STARTER_CRONTAB.as_bytes())
+        .with_context(|| format!("write {}", crontab.display()))?;
+    Ok(Init::Created { config, crontab })
 }
 
 fn default_state_dir(environment: &Environment, home: &Path) -> PathBuf {

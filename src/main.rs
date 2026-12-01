@@ -32,6 +32,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Create starter settings and a crontab if neither exists.
+    Init,
     /// Parse a crontab and show its upcoming runs.
     Check {
         /// Crontab file (defaults to the configured crontab).
@@ -154,6 +156,16 @@ fn print_history(dir: &Path, limit: u32) -> Result<()> {
 
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
+        Command::Init => match config::init()? {
+            config::Init::Created { config, crontab } => {
+                println!("Created {}", config.display());
+                println!("Created {}", crontab.display());
+                println!("Run `herdr-cron check` to preview the schedule.");
+            }
+            config::Init::Existing(path) => {
+                println!("{} already exists. No files changed.", path.display());
+            }
+        },
         Command::Check { crontab, next } => {
             let settings = config::Settings::load(config::Overrides {
                 crontab,
