@@ -4,10 +4,11 @@ use crate::{
     schedule::Job,
 };
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use chrono_tz::Tz;
 use std::{
     collections::HashSet,
+    fmt::Write as _,
     io::{BufRead, BufReader},
     path::Path,
     process::Child,
@@ -45,6 +46,50 @@ impl Core for Hc {
     }
 }
 
+fn run_message(
+    status: &str,
+    scheduled: i64,
+    command: &str,
+    terminal: Option<&str>,
+    outcome: Option<&str>,
+) -> String {
+    let scheduled = DateTime::from_timestamp(scheduled, 0).map_or_else(
+        || scheduled.to_string(),
+        |time| time.to_rfc3339_opts(SecondsFormat::Secs, true),
+    );
+    let mut line = format!("{status} (scheduled {scheduled}");
+    if let Some(terminal) = terminal {
+        let _ = write!(line, ", terminal {terminal}");
+    }
+    if let Some(outcome) = outcome {
+        let _ = write!(line, ", {outcome}");
+    }
+    line.push_str("): ");
+    for c in command.chars() {
+        if c.is_control() {
+            line.extend(c.escape_debug());
+        } else {
+            line.push(c);
+        }
+    }
+    line
+}
+
+fn completion_message(scheduled: i64, command: &str, result: &Completion<'_>) -> String {
+    let outcome = match (result.signal, result.exit_code) {
+        (Some(signal), _) => format!("signal {signal}"),
+        (None, Some(code)) => format!("exit {code}"),
+        (None, None) => "no exit status".into(),
+    };
+    run_message(
+        result.state.as_str(),
+        scheduled,
+        command,
+        Some(result.terminal),
+        Some(&outcome),
+    )
+}
+
 fn reconcile(db: &Ledger, core: &impl Core, owner: &str, now: i64) -> Result<HashSet<String>> {
     let terminals = core.list(owner)?;
     let mut seen = HashSet::new();
@@ -80,7 +125,7 @@ fn reconcile(db: &Ledger, core: &impl Core, owner: &str, now: i64) -> Result<Has
                 let output = match core.read(&terminal.address) {
                     Ok(output) => output,
                     Err(error) => {
-                        eprintln!("collect {}: {error:#}", terminal.address);
+                        log::warn!("collect {}: {error:#}", terminal.address);
                         continue;
                     }
                 };
@@ -89,23 +134,26 @@ fn reconcile(db: &Ledger, core: &impl Core, owner: &str, now: i64) -> Result<Has
                     (Some(_), _) | (None, Some(_)) => (State::Failed, None),
                     (None, None) => (State::Unknown, Some("core reported no exit status")),
                 };
-                db.collect(
-                    &key,
-                    Completion {
-                        state,
-                        terminal: &terminal.address,
-                        finished: terminal.finished_ms.map_or(now, |ms| ms.div_euclid(1000)),
-                        exit_code: terminal.exit_code,
-                        signal: terminal.signal,
-                        output: &output,
-                        detail,
-                    },
-                )?;
-                eprintln!("{} {} ({})", state.as_str(), key.label(), terminal.address);
+                let result = Completion {
+                    state,
+                    terminal: &terminal.address,
+                    finished: terminal.finished_ms.map_or(now, |ms| ms.div_euclid(1000)),
+                    exit_code: terminal.exit_code,
+                    signal: terminal.signal,
+                    output: &output,
+                    detail,
+                };
+                let message = completion_message(key.scheduled, &run.command, &result);
+                db.collect(&key, result)?;
+                match state {
+                    State::Succeeded => log::info!("{message}"),
+                    State::Failed => log::error!("{message}"),
+                    _ => log::warn!("{message}"),
+                }
             }
             // If the process died after persisting output, this is safe to retry.
             if let Err(error) = core.remove(&terminal.address) {
-                eprintln!("remove {}: {error:#}", terminal.address);
+                log::warn!("remove {}: {error:#}", terminal.address);
             }
         }
     }
@@ -155,11 +203,16 @@ impl Dispatch<'_> {
                 match core.launch(self.owner, &key.label(), &job.command, self.cwd) {
                     Ok(address) => {
                         self.db.running(&key, &address)?;
-                        eprintln!("started {} ({address})", key.label());
+                        log::info!(
+                            "{}",
+                            run_message("started", scheduled, &job.command, Some(&address), None)
+                        );
                     }
                     Err(error) => {
                         // The request may have reached core. Keep the claim and reconcile.
-                        eprintln!("launch {}: {error:#}", key.label());
+                        let message =
+                            run_message("launch unconfirmed", scheduled, &job.command, None, None);
+                        log::warn!("{message}; {error:#}");
                     }
                 }
             }
@@ -178,6 +231,15 @@ impl Events {
     fn start(core: &Hc, owner: &str, wake: SyncSender<()>) -> Result<Self> {
         let mut child = core.events(owner)?;
         let stdout = child.stdout.take().expect("event stdout is piped");
+        let stderr = child.stderr.take().expect("event stderr is piped");
+        std::thread::spawn(move || {
+            for bytes in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
+                let line = String::from_utf8_lossy(&bytes);
+                if !line.trim_end().is_empty() {
+                    log::warn!("hc events: {}", line.trim_end());
+                }
+            }
+        });
         let closed = Arc::new(AtomicBool::new(false));
         let reader_closed = Arc::clone(&closed);
         std::thread::spawn(move || {
@@ -207,7 +269,7 @@ fn minute_at(now: i64) -> i64 {
 
 fn report_gap(previous: i64, current: i64) {
     if current - previous > MINUTE {
-        eprintln!(
+        log::info!(
             "skipped {} elapsed schedule minute(s); no catch-up",
             (current - previous) / MINUTE - 1
         );
@@ -242,7 +304,7 @@ pub fn serve(core: &Hc, state_dir: &Path, cwd: &Path, jobs: &[Job], zone: Tz) ->
         cursor = cursor.max(previous);
     }
     db.remember_minute(cursor)?;
-    eprintln!(
+    log::info!(
         "serving {} job(s) in {zone}; state: {}",
         jobs.len(),
         state_dir.display()
@@ -261,7 +323,7 @@ pub fn serve(core: &Hc, state_dir: &Path, cwd: &Path, jobs: &[Job], zone: Tz) ->
         if events.is_none() && Instant::now() >= retry_at {
             match Events::start(core, &owner, wake.clone()) {
                 Ok(listener) => events = Some(listener),
-                Err(error) => eprintln!("watch core: {error:#}"),
+                Err(error) => log::warn!("watch core: {error:#}"),
             }
             retry_at = Instant::now() + RECONNECT;
         }
@@ -282,13 +344,13 @@ pub fn serve(core: &Hc, state_dir: &Path, cwd: &Path, jobs: &[Job], zone: Tz) ->
             Err(error) => {
                 let message = format!("{error:#}");
                 if last_core_error.as_ref() != Some(&message) {
-                    eprintln!("reconcile core (dispatch paused): {message}");
+                    log::warn!("reconcile core (dispatch paused): {message}");
                     last_core_error = Some(message);
                 }
                 // No dispatch without a fresh view of existing runs.
                 if minute > cursor {
                     report_gap(cursor, minute);
-                    eprintln!("skipped schedule minute {minute}: core state unavailable");
+                    log::warn!("skipped schedule minute {minute}: core state unavailable");
                     db.remember_minute(minute)?;
                     cursor = minute;
                 }
@@ -308,6 +370,44 @@ pub fn serve(core: &Hc, state_dir: &Path, cwd: &Path, jobs: &[Job], zone: Tz) ->
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn start_log_shows_the_command_time_and_terminal_on_one_line() {
+        let message = run_message("started", 60, "echo \"Hello world\"", Some("t3g"), None);
+        assert_eq!(
+            message,
+            "started (scheduled 1970-01-01T00:01:00Z, terminal t3g): echo \"Hello world\""
+        );
+        let message = run_message("started", 60, "echo 'a\nb\u{1b}'", Some("t3g"), None);
+        assert!(message.ends_with(r"echo 'a\nb\u{1b}'"));
+    }
+
+    #[test]
+    fn completion_log_shows_the_result_but_not_the_job_output() {
+        for (state, exit_code, signal, outcome) in [
+            (State::Succeeded, Some(0), None, "exit 0"),
+            (State::Failed, Some(7), None, "exit 7"),
+            (State::Failed, None, Some(15), "signal 15"),
+            (State::Unknown, None, None, "no exit status"),
+        ] {
+            let result = Completion {
+                state,
+                terminal: "t3g",
+                finished: 61,
+                exit_code,
+                signal,
+                output: "private job output",
+                detail: None,
+            };
+            assert_eq!(
+                completion_message(60, "echo example", &result),
+                format!(
+                    "{} (scheduled 1970-01-01T00:01:00Z, terminal t3g, {outcome}): echo example",
+                    state.as_str()
+                )
+            );
+        }
+    }
 
     #[derive(Default)]
     struct Fake {

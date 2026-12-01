@@ -132,6 +132,28 @@ fn check_reports_line_and_field_without_creating_state() -> anyhow::Result<()> {
 }
 
 #[test]
+fn serve_prefixes_every_line_of_a_startup_error() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let crontab = home.path().join("missing\ncrontab");
+    let result = cli(home.path())
+        .env_remove("RUST_LOG")
+        .args(["serve", "--timezone", "UTC"])
+        .arg(crontab)
+        .output()?;
+    assert!(!result.status.success(), "{result:?}");
+    assert!(result.stdout.is_empty(), "{result:?}");
+    let logs = String::from_utf8(result.stderr)?;
+    assert_eq!(logs.lines().count(), 2, "{logs}");
+    for line in logs.lines() {
+        let (timestamp, message) = line.split_once(' ').unwrap();
+        let timestamp = chrono::DateTime::parse_from_rfc3339(timestamp)?;
+        assert_eq!(timestamp.offset().local_minus_utc(), 0);
+        assert!(message.starts_with("herdr-cron ERROR: "), "{line}");
+    }
+    Ok(())
+}
+
+#[test]
 fn explicit_history_path_works_without_state_or_valid_settings() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let state_dir = dir.path().join("state");

@@ -142,7 +142,7 @@ impl Hc {
             .arg(format!("{OWNER_LABEL}={owner}"))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             .spawn()
             .context("failed to start hc events")
     }

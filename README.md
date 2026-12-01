@@ -69,13 +69,14 @@ The LaunchAgent uses the resolved `hc` path, your home, and the relevant XDG and
 - Five time fields followed by a `/bin/sh -c` command. Blank lines and full-line comments are ignored. Lists, ranges, steps, month and weekday names, and Sunday as `0` or `7` are supported. When both day fields are restricted, either may match.
 - Timezone comes from `--timezone`, `config.toml`, `TZ`, then the system timezone. Use an IANA name such as `America/New_York`. A skipped local time never fires. A repeated local time can fire twice, once per UTC instant, subject to overlap policy.
 - No special `@` schedules, crontab environment assignments, or unescaped `%` stdin syntax. Use `\%` for a literal `%`. Identical job lines are rejected. A job's schedule fields and command define its identity, independent of line order. Editing either creates a new job identity.
-- Jobs start in `$HOME` unless `cwd` or `serve --cwd` is set, and get Herdr Core’s environment. Keep credentials out of commands: the command text and terminal output are stored in local history.
+- Jobs start in `$HOME` unless `cwd` or `serve --cwd` is set, and get Herdr Core’s environment. Keep credentials out of commands: command text appears in supervisor logs and local history.
 
 ## Runs and recovery
 
 - Different jobs may run concurrently. A job is skipped if its previous terminal is still live. Missed minutes are not replayed. If Core cannot be reached, dispatch pauses until it can inspect existing runs again.
 - State lives in `$XDG_STATE_HOME/herdr-cron` or `~/.local/state/herdr-cron`. Use `--state-dir` for an independent schedule and keep it pointed at the same Core session when restarting. `serve` holds an exclusive OS file lock on `serve.lock` in that directory. A second supervisor exits with an error. The OS releases the lock when the supervisor exits, even after a crash.
 - The supervisor records each launch before asking Core to start the job. On restart, it matches labelled terminals to the ledger. A launch that may have happened but cannot be confirmed is marked `unknown`, never reissued.
+- Supervisor logs go to stderr and prefix each line with a UTC timestamp, `herdr-cron`, and a level. Run messages show the command, scheduled time (UTC), terminal ID, and exit status. Job output stays in `history`. For manual `serve`, set `RUST_LOG` to change the default level (`info`).
 - `history` shows the terminal ID, exit result and output tail (up to 1,000 scrollback lines plus the screen, capped at 64 KiB). It is not a raw stdout/stderr log. The supervisor removes finished terminals only after saving the result. Run history is not automatically pruned.
 
 ## Local builds

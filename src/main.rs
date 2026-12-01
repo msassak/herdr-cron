@@ -5,6 +5,7 @@ mod daemon;
 mod doctor;
 mod hc;
 mod ledger;
+mod logging;
 mod schedule;
 mod supervisor;
 
@@ -251,10 +252,18 @@ fn run(cli: Cli) -> Result<()> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let is_serve = matches!(cli.command, Command::Serve { .. });
+    if is_serve {
+        logging::init();
+    }
     #[cfg(target_os = "macos")]
     let is_doctor = matches!(cli.command, Command::Doctor);
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
+        Err(error) if is_serve => {
+            log::error!("{error:#}");
+            ExitCode::FAILURE
+        }
         Err(error) => {
             let diagnostic = format!("herdr-cron: {error:#}");
             #[cfg(target_os = "macos")]
