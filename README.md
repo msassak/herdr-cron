@@ -61,6 +61,7 @@ You need:
 |---|---|
 | Recent runs and output | `herdr-cron history` |
 | Scheduler log | `tail -f ~/Library/Logs/herdr-cron/daemon.log` |
+| List job terminals | `hc ls --all --label herdr-cron=true` |
 | Watch a running job | `hc attach <terminal>` (Ctrl+\ detaches) |
 | Apply `config.toml` changes or an upgrade | `herdr-cron daemon restart` |
 | Health check | `herdr-cron doctor` |

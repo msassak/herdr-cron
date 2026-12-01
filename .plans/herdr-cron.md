@@ -42,7 +42,7 @@ hc run --bg --no-parent --name herdr-cron -- \
   herdr-cron serve "$HOME/.config/herdr-cron/crontab"
 ```
 
-Running under `hc` does **not** make the scheduler boot-persistent. `--keep` restores a shell, not the original command. If unattended startup after reboot is needed, use `launchd` or `systemd` to supervise `hc-cron`.
+Running under `hc` does **not** make the scheduler boot-persistent. `--keep` restores a shell, not the original command. If unattended startup after reboot is needed, use `launchd` or `systemd` to supervise `herdr-cron`.
 
 ## First milestone
 

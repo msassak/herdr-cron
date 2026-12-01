@@ -5,8 +5,10 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
-const OWNER_LABEL: &str = "hc-cron-owner";
-const OCCURRENCE_LABEL: &str = "hc-cron-occurrence";
+const OWNER_LABEL: &str = "herdr-cron-owner";
+const OCCURRENCE_LABEL: &str = "herdr-cron-occurrence";
+/// On every job terminal, for `hc ls --label herdr-cron=true` across schedules.
+const JOB_LABEL: &str = "herdr-cron=true";
 const READ_HISTORY_LINES: &str = "1000";
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 const TRUNCATED_MARKER: &str = "[earlier terminal output omitted]";
@@ -97,6 +99,8 @@ impl Hc {
             .arg(format!("{OWNER_LABEL}={owner}"))
             .arg("--label")
             .arg(format!("{OCCURRENCE_LABEL}={occurrence}"))
+            .arg("--label")
+            .arg(JOB_LABEL)
             .arg("/bin/sh")
             .arg("-c")
             .arg(command)
@@ -274,7 +278,7 @@ mod tests {
     fn terminal_wire_format_maps_state_and_labels() {
         let wire: TerminalWire = serde_json::from_str(
             r#"{
-            "address":"t1", "state":"finished", "labels":{"hc-cron-occurrence":"daily-42"},
+            "address":"t1", "state":"finished", "labels":{"herdr-cron-occurrence":"daily-42"},
             "exit_code":7, "signal":null, "finished_ms":1234, "reason":"exited"
         }"#,
         )
@@ -297,7 +301,7 @@ mod tests {
     fn live_terminal_can_have_no_exit_facts() {
         let wire: TerminalWire = serde_json::from_str(
             r#"{
-            "address":"t2", "state":"live", "labels":{"hc-cron-occurrence":"daily-43"},
+            "address":"t2", "state":"live", "labels":{"herdr-cron-occurrence":"daily-43"},
             "exit_code":null, "signal":null, "finished_ms":null
         }"#,
         )
@@ -320,6 +324,40 @@ mod tests {
         let result = read.tail(40);
         assert!(result.len() <= 40 && result.ends_with('é'));
         assert!(!local_address("remote/t7"));
+    }
+
+    #[test]
+    fn launch_labels_the_owner_occurrence_and_herdr_cron() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let fake = dir.path().join("hc");
+        let args = dir.path().join("args");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\necho '{{\"address\":\"t9\"}}'\n",
+                args.display()
+            ),
+        )?;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700))?;
+        let address = Hc::new(fake.into_os_string()).launch("me", "job@60", "true", dir.path())?;
+        assert_eq!(address, "t9");
+        let args = std::fs::read_to_string(args)?;
+        let labels: Vec<_> = args
+            .lines()
+            .zip(args.lines().skip(1))
+            .filter(|(flag, _)| *flag == "--label")
+            .map(|(_, label)| label)
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "herdr-cron-owner=me",
+                "herdr-cron-occurrence=job@60",
+                "herdr-cron=true"
+            ]
+        );
+        Ok(())
     }
 
     #[test]
