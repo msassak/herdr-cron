@@ -1,4 +1,5 @@
 use crate::{
+    config,
     hc::{Hc, Terminal},
     ledger::{self, Completion, Key, Ledger, State},
     schedule::Job,
@@ -9,8 +10,9 @@ use chrono_tz::Tz;
 use std::{
     collections::HashSet,
     fmt::Write as _,
-    io::{BufRead, BufReader},
-    path::Path,
+    fs,
+    io::{self, BufRead, BufReader},
+    path::{Path, PathBuf},
     process::Child,
     sync::{
         Arc,
@@ -23,6 +25,133 @@ use std::{
 const MINUTE: i64 = 60;
 const RECHECK: Duration = Duration::from_secs(10);
 const RECONNECT: Duration = Duration::from_secs(5);
+const SETTLE: Duration = Duration::from_millis(200);
+
+/// Crontab bytes; `None` when the file does not exist.
+type Contents = Option<Vec<u8>>;
+
+/// Where the running scheduler rereads its crontab.
+pub trait Source {
+    fn path(&self) -> &Path;
+    fn read(&self) -> io::Result<Contents>;
+    /// Waits before a confirming read so that a save in progress can finish.
+    fn settle(&self);
+}
+
+pub struct CrontabFile(pub PathBuf);
+
+impl Source for CrontabFile {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+    fn read(&self) -> io::Result<Contents> {
+        match fs::read(&self.0) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+    fn settle(&self) {
+        std::thread::sleep(SETTLE);
+    }
+}
+
+/// The jobs being served and the crontab contents they came from.
+pub struct Schedule {
+    contents: Contents,
+    jobs: Vec<Job>,
+}
+
+impl Schedule {
+    pub fn new(contents: Vec<u8>, jobs: Vec<Job>) -> Self {
+        Self {
+            contents: Some(contents),
+            jobs,
+        }
+    }
+}
+
+enum Review {
+    Unchanged,
+    Replaced(Schedule),
+    Rejected(String),
+}
+
+/// Decides what to serve after a crontab read. `second` is a confirming read, called only
+/// when `first` differs from the served contents.
+fn review(
+    current: &Schedule,
+    path: &Path,
+    first: io::Result<Contents>,
+    second: impl FnOnce() -> io::Result<Contents>,
+) -> Review {
+    let unreadable =
+        |error: io::Error| Review::Rejected(format!("read {}: {error}", path.display()));
+    let contents = match first {
+        Ok(contents) if contents == current.contents => return Review::Unchanged,
+        Ok(contents) => contents,
+        Err(error) => return unreadable(error),
+    };
+    match second() {
+        Ok(again) if again == contents => {}
+        Ok(_) => return Review::Unchanged, // Still being written; look again next wake.
+        Err(error) => return unreadable(error),
+    }
+    match contents {
+        None => Review::Replaced(Schedule {
+            contents: None,
+            jobs: Vec::new(),
+        }),
+        Some(bytes) => match config::parse_crontab(path, &bytes) {
+            Ok(jobs) => Review::Replaced(Schedule::new(bytes, jobs)),
+            Err(error) => Review::Rejected(format!("{error:#}")),
+        },
+    }
+}
+
+/// Counts job identities in `new` but not `old`, and in `old` but not `new`.
+fn changes(old: &[Job], new: &[Job]) -> (usize, usize) {
+    let ids = |jobs: &[Job]| {
+        jobs.iter()
+            .map(|job| job.id.clone())
+            .collect::<HashSet<_>>()
+    };
+    let (old, new) = (ids(old), ids(new));
+    (new.difference(&old).count(), old.difference(&new).count())
+}
+
+/// Rereads the crontab and returns the schedule to serve next. An unusable crontab
+/// warns on every call until it is fixed.
+fn refresh(current: Schedule, source: &impl Source) -> Schedule {
+    let path = source.path();
+    let second = || {
+        source.settle();
+        source.read()
+    };
+    match review(&current, path, source.read(), second) {
+        Review::Unchanged => current,
+        Review::Rejected(message) => {
+            log::warn!(
+                "{message}; still serving the previous crontab ({} job(s))",
+                current.jobs.len()
+            );
+            current
+        }
+        Review::Replaced(next) => {
+            let (added, removed) = changes(&current.jobs, &next.jobs);
+            if next.contents.is_none() {
+                log::warn!("crontab {} not found; serving 0 jobs", path.display());
+            } else {
+                log::info!(
+                    "reloaded crontab {}: {} job(s), {added} added, {removed} removed",
+                    path.display(),
+                    next.jobs.len()
+                );
+            }
+            next
+        }
+    }
+}
 
 trait Core {
     fn list(&self, owner: &str) -> Result<Vec<Terminal>>;
@@ -169,7 +298,6 @@ struct Dispatch<'a> {
     db: &'a Ledger,
     cwd: &'a Path,
     owner: &'a str,
-    jobs: &'a [Job],
     zone: Tz,
 }
 
@@ -178,16 +306,13 @@ impl Dispatch<'_> {
         &self,
         core: &impl Core,
         scheduled: i64,
+        jobs: &[Job],
         busy: &HashSet<String>,
         stop: &AtomicBool,
     ) -> Result<()> {
         let instant =
             DateTime::from_timestamp(scheduled, 0).context("invalid scheduled instant")?;
-        for job in self
-            .jobs
-            .iter()
-            .filter(|job| job.matches(instant, self.zone))
-        {
+        for job in jobs.iter().filter(|job| job.matches(instant, self.zone)) {
             if stop.load(Ordering::Relaxed) {
                 break;
             }
@@ -276,7 +401,14 @@ fn report_gap(previous: i64, current: i64) {
     }
 }
 
-pub fn serve(core: &Hc, state_dir: &Path, cwd: &Path, jobs: &[Job], zone: Tz) -> Result<()> {
+pub fn serve(
+    core: &Hc,
+    state_dir: &Path,
+    cwd: &Path,
+    schedule: Schedule,
+    source: &impl Source,
+    zone: Tz,
+) -> Result<()> {
     let _lock = ledger::serve_lock(state_dir)?;
     let db = Ledger::open(state_dir)?;
     let owner = db.owner()?;
@@ -284,9 +416,9 @@ pub fn serve(core: &Hc, state_dir: &Path, cwd: &Path, jobs: &[Job], zone: Tz) ->
         db: &db,
         cwd,
         owner: &owner,
-        jobs,
         zone,
     };
+    let mut schedule = schedule;
     let (wake, inbox) = mpsc::sync_channel(1);
     let stopping = Arc::new(AtomicBool::new(false));
     let stop = Arc::clone(&stopping);
@@ -306,7 +438,7 @@ pub fn serve(core: &Hc, state_dir: &Path, cwd: &Path, jobs: &[Job], zone: Tz) ->
     db.remember_minute(cursor)?;
     log::info!(
         "serving {} job(s) in {zone}; state: {}",
-        jobs.len(),
+        schedule.jobs.len(),
         state_dir.display()
     );
 
@@ -327,6 +459,8 @@ pub fn serve(core: &Hc, state_dir: &Path, cwd: &Path, jobs: &[Job], zone: Tz) ->
             }
             retry_at = Instant::now() + RECONNECT;
         }
+        // Before dispatch, so an edit saved before a minute boundary applies to that minute.
+        schedule = refresh(schedule, source);
         let now = Utc::now().timestamp();
         let minute = minute_at(now);
         match reconcile(&db, core, &owner, now) {
@@ -336,7 +470,7 @@ pub fn serve(core: &Hc, state_dir: &Path, cwd: &Path, jobs: &[Job], zone: Tz) ->
                 let current = minute_at(Utc::now().timestamp());
                 if current > cursor {
                     report_gap(cursor, current);
-                    dispatch.minute(core, current, &busy, &stopping)?;
+                    dispatch.minute(core, current, &schedule.jobs, &busy, &stopping)?;
                     db.remember_minute(current)?;
                     cursor = current;
                 }
@@ -586,6 +720,151 @@ mod tests {
         Ok(())
     }
 
+    fn schedule(text: &str) -> Schedule {
+        let jobs = crate::schedule::parse(text).unwrap();
+        Schedule::new(text.into(), jobs)
+    }
+
+    fn found(text: &str) -> io::Result<Contents> {
+        Ok(Some(text.into()))
+    }
+
+    fn not_called() -> io::Result<Contents> {
+        panic!("confirming read not expected")
+    }
+
+    fn path() -> &'static Path {
+        Path::new("/cron/crontab")
+    }
+
+    #[test]
+    fn review_ignores_unchanged_and_half_written_contents() {
+        let current = schedule("* * * * * a\n");
+        assert!(matches!(
+            review(&current, path(), found("* * * * * a\n"), not_called),
+            Review::Unchanged
+        ));
+        assert!(matches!(
+            review(&current, path(), found("* * * * * b\n"), || found(
+                "* * * * * b\n* *"
+            )),
+            Review::Unchanged
+        ));
+    }
+
+    #[test]
+    fn review_replaces_on_a_valid_change_and_counts_identities() {
+        let current = schedule("* * * * * a\n* * * * * b\n");
+        let text = "* * * * * b\n0 * * * * c\n0 * * * * d\n";
+        let Review::Replaced(next) = review(&current, path(), found(text), || found(text)) else {
+            panic!("expected a reload");
+        };
+        assert_eq!(next.jobs.len(), 3);
+        assert_eq!(changes(&current.jobs, &next.jobs), (2, 1));
+        assert!(matches!(
+            review(&next, path(), found(text), not_called),
+            Review::Unchanged
+        ));
+    }
+
+    #[test]
+    fn invalid_or_unreadable_crontab_keeps_the_schedule_and_is_rejected_every_time() {
+        let current = schedule("* * * * * a\n");
+        let bad = "61 * * * * a\n";
+        for _ in 0..2 {
+            let Review::Rejected(message) = review(&current, path(), found(bad), || found(bad))
+            else {
+                panic!("expected a rejection");
+            };
+            assert!(
+                message.contains("/cron/crontab") && message.contains("line 1: minute field"),
+                "{message}"
+            );
+        }
+        let Review::Rejected(message) = review(
+            &current,
+            path(),
+            Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            not_called,
+        ) else {
+            panic!("expected a rejection");
+        };
+        assert!(message.starts_with("read /cron/crontab: "), "{message}");
+        let good = "0 * * * * b\n";
+        assert!(matches!(
+            review(&current, path(), found(good), || found(good)),
+            Review::Replaced(_)
+        ));
+    }
+
+    #[test]
+    fn deleted_crontab_serves_no_jobs() {
+        let current = schedule("* * * * * a\n");
+        let Review::Replaced(next) = review(&current, path(), Ok(None), || Ok(None)) else {
+            panic!("expected a reload");
+        };
+        assert!(next.jobs.is_empty());
+        assert!(matches!(
+            review(&next, path(), Ok(None), not_called),
+            Review::Unchanged
+        ));
+        assert!(matches!(
+            review(&next, path(), found(""), || found("")),
+            Review::Replaced(_)
+        ));
+    }
+
+    struct FakeSource(RefCell<Vec<io::Result<Contents>>>);
+
+    impl Source for FakeSource {
+        fn path(&self) -> &Path {
+            path()
+        }
+        fn read(&self) -> io::Result<Contents> {
+            self.0.borrow_mut().remove(0)
+        }
+        fn settle(&self) {}
+    }
+
+    #[test]
+    fn edited_crontab_dispatches_the_new_jobs_only() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Ledger::open(dir.path())?;
+        let core = Fake::default();
+        let dispatch = Dispatch {
+            db: &db,
+            cwd: dir.path(),
+            owner: "owner",
+            zone: chrono_tz::UTC,
+        };
+        let old = schedule("* * * * * old\n");
+        let old_id = old.jobs[0].id.clone();
+        let text = "* * * * * new\n";
+        let source = FakeSource(RefCell::new(vec![found(text), found(text)]));
+        let current = refresh(old, &source);
+        assert!(source.0.borrow().is_empty());
+        let stop = AtomicBool::new(false);
+        dispatch.minute(&core, 60, &current.jobs, &HashSet::new(), &stop)?;
+        assert_eq!(core.launched.get(), 1);
+        let key = |job: &str| Key {
+            job: job.into(),
+            scheduled: 60,
+        };
+        assert!(db.get(&key(&current.jobs[0].id))?.is_some());
+        assert!(db.get(&key(&old_id))?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_crontab_keeps_dispatching_the_previous_jobs() {
+        let old = schedule("* * * * * old\n");
+        let bad = "nonsense\n";
+        let source = FakeSource(RefCell::new(vec![found(bad), found(bad)]));
+        let current = refresh(old, &source);
+        assert_eq!(current.jobs[0].command, "old");
+        assert_eq!(current.contents.as_deref(), Some(&b"* * * * * old\n"[..]));
+    }
+
     #[test]
     fn skips_overlap_and_never_retries_an_ambiguous_occurrence() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -596,12 +875,11 @@ mod tests {
             db: &db,
             cwd: dir.path(),
             owner: "owner",
-            jobs: &jobs,
             zone: chrono_tz::UTC,
         };
         let stop = AtomicBool::new(false);
         let job = jobs[0].id.clone();
-        dispatch.minute(&core, 60, &HashSet::from([job.clone()]), &stop)?;
+        dispatch.minute(&core, 60, &jobs, &HashSet::from([job.clone()]), &stop)?;
         assert_eq!(
             db.get(&Key {
                 job: job.clone(),
@@ -612,9 +890,9 @@ mod tests {
             State::Skipped
         );
         let busy = reconcile(&db, &core, "owner", 120)?;
-        dispatch.minute(&core, 120, &busy, &stop)?;
+        dispatch.minute(&core, 120, &jobs, &busy, &stop)?;
         reconcile(&db, &core, "owner", 121)?;
-        dispatch.minute(&core, 120, &busy, &stop)?;
+        dispatch.minute(&core, 120, &jobs, &busy, &stop)?;
         assert_eq!(core.launched.get(), 1);
         assert_eq!(
             db.get(&Key {

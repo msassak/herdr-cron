@@ -72,7 +72,7 @@ enum Command {
 enum DaemonAction {
     /// Install and start the LaunchAgent. At later logins, launchd starts it.
     Install,
-    /// Restart the scheduler so it rereads the crontab and settings.
+    /// Restart the scheduler so it rereads config.toml and the crontab now.
     Restart,
     /// Remove the LaunchAgent, keeping config, logs, and history.
     Uninstall,
@@ -191,7 +191,11 @@ fn run(cli: Cli) -> Result<()> {
                 state_dir: cli.state_dir,
                 timezone: cli.timezone,
             })?;
-            let jobs = settings.jobs()?;
+            // Startup needs a valid crontab; later edits are reloaded by the supervisor.
+            let path = &settings.crontab;
+            let contents =
+                std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+            let jobs = config::parse_crontab(path, &contents)?;
             let work_dir = settings.cwd.canonicalize().with_context(|| {
                 format!("resolve job working directory {}", settings.cwd.display())
             })?;
@@ -206,7 +210,8 @@ fn run(cli: Cli) -> Result<()> {
                 &core,
                 &settings.state_dir,
                 &work_dir,
-                &jobs,
+                supervisor::Schedule::new(contents, jobs),
+                &supervisor::CrontabFile(settings.crontab.clone()),
                 settings.timezone,
             )?;
         }

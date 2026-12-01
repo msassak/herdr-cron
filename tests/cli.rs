@@ -268,3 +268,74 @@ fn doctor_reports_missing_agent_without_starting_core_or_creating_files() -> any
     assert!(!home.path().join("Library").exists());
     Ok(())
 }
+
+#[test]
+#[ignore = "slow: waits for the supervisor's 10 s crontab polls"]
+fn serve_reloads_a_valid_crontab_and_warns_until_an_invalid_one_is_fixed() -> anyhow::Result<()> {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+
+    struct Running(std::process::Child);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn wait_for(log: &Path, done: impl Fn(&str) -> bool) -> anyhow::Result<String> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let text = fs::read_to_string(log)?;
+            if done(&text) {
+                return Ok(text);
+            }
+            anyhow::ensure!(Instant::now() < deadline, "timed out; log:\n{text}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    const WARNING: &str = "still serving the previous crontab (1 job(s))";
+    let home = tempfile::tempdir()?;
+    let hc = home.path().join("fake-hc");
+    fs::write(
+        &hc,
+        "#!/bin/sh\ncase \"$1\" in\n  ls) echo '{\"terminals\":[]}' ;;\n  events) exec sleep 600 ;;\n  *) exit 1 ;;\nesac\n",
+    )?;
+    fs::set_permissions(&hc, fs::Permissions::from_mode(0o700))?;
+    let crontab = home.path().join("crontab");
+    // January 1 at midnight: never due during the test.
+    fs::write(&crontab, "0 0 1 1 * echo first\n")?;
+    let log = home.path().join("serve.log");
+    let _serve = Running(
+        cli(home.path())
+            .env("HERDR_CRON_HC", &hc)
+            .env("RUST_LOG", "info")
+            .args(["serve", "--timezone", "UTC", "--state-dir"])
+            .arg(home.path().join("state"))
+            .arg(&crontab)
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&log)?)
+            .spawn()?,
+    );
+    wait_for(&log, |text| text.contains("serving 1 job(s)"))?;
+
+    fs::write(&crontab, "61 * * * * echo broken\n")?;
+    let text = wait_for(&log, |text| text.matches(WARNING).count() >= 2)?;
+    let warning = text.lines().find(|line| line.contains(WARNING)).unwrap();
+    assert!(warning.contains(" WARN: "), "{warning}");
+    assert!(warning.contains("line 1: minute field"), "{warning}");
+
+    fs::write(&crontab, "0 0 1 1 * echo second\n0 0 2 1 * echo third\n")?;
+    wait_for(&log, |text| {
+        text.contains("reloaded crontab") && text.contains("2 job(s), 2 added, 1 removed")
+    })?;
+    std::thread::sleep(Duration::from_secs(12));
+    let text = fs::read_to_string(&log)?;
+    let after = text.split("reloaded crontab").nth(1).unwrap();
+    assert!(!after.contains(" WARN: "), "{text}");
+    Ok(())
+}

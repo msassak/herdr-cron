@@ -18,6 +18,14 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+/// Parses crontab bytes. Errors name `path`.
+pub fn parse_crontab(path: &Path, contents: &[u8]) -> Result<Vec<crate::schedule::Job>> {
+    std::str::from_utf8(contents)
+        .context("not UTF-8")
+        .and_then(crate::schedule::parse)
+        .with_context(|| format!("parse {}", path.display()))
+}
+
 const APP: &str = "herdr-cron";
 const CONFIG_FILE: &str = "config.toml";
 const CRONTAB_FILE: &str = "crontab";
@@ -165,9 +173,8 @@ impl Settings {
     /// Read and parse the crontab.
     pub fn jobs(&self) -> Result<Vec<crate::schedule::Job>> {
         let path = &self.crontab;
-        let contents =
-            fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-        crate::schedule::parse(&contents).with_context(|| format!("parse {}", path.display()))
+        let contents = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+        parse_crontab(path, &contents)
     }
 
     /// Absolute path of the `hc` executable. Symlinks are kept, so the path

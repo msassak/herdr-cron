@@ -301,7 +301,7 @@ fn crontab(inputs: &Inputs, now: DateTime<Utc>) -> Vec<Finding> {
         Err(e) => findings.push(error(
             Section::Config,
             format!("crontab {}: {e:#}", path.display()),
-            "fix the reported line, then run `herdr-cron check`",
+            "fix the reported line, then run `herdr-cron check`; a running scheduler keeps its last valid crontab until then",
         )),
         Ok(jobs) if jobs.is_empty() => findings.push(warning(
             Section::Config,

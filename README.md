@@ -47,14 +47,13 @@ You need:
    herdr-cron history --limit 1   # "succeeded" with "Hello world" output
    ```
 
-5. **Add your own jobs.** Edit `~/.config/herdr-cron/crontab`, then:
+5. **Add your own jobs.** Edit `~/.config/herdr-cron/crontab`, then preview it:
 
    ```sh
    herdr-cron check
-   herdr-cron daemon restart
    ```
 
-   `daemon restart` checks the crontab first. If it has errors, the running scheduler is left alone.
+   The scheduler rereads the crontab within about 10 seconds and logs `reloaded crontab`. If the crontab has errors, it keeps the last valid version and logs a warning about every 10 seconds until you fix it. Run `herdr-cron daemon restart` to apply an edit immediately.
 
 ## Daily use
 
@@ -63,7 +62,7 @@ You need:
 | Recent runs and output | `herdr-cron history` |
 | Scheduler log | `tail -f ~/Library/Logs/herdr-cron/daemon.log` |
 | Watch a running job | `hc attach <terminal>` (Ctrl+\ detaches) |
-| Apply crontab or settings changes | `herdr-cron daemon restart` |
+| Apply `config.toml` changes or an upgrade | `herdr-cron daemon restart` |
 | Health check | `herdr-cron doctor` |
 
 `doctor` checks your settings, whether the agent starts at login, and whether it is running now. It suggests fixes without changing anything. It uses color in a terminal; set `NO_COLOR=1` for plain text.
@@ -95,7 +94,7 @@ On Linux, there is no login service. Install and create a schedule as above, the
 hc run --bg --no-parent --name herdr-cron -- herdr-cron serve
 ```
 
-`serve` stays in the foreground and reads the crontab once. Restart it to apply changes. Jobs already started survive a supervisor exit. `hc --keep` does not rerun programs. Both `check` and `serve` also accept an explicit crontab path.
+`serve` stays in the foreground and reloads the crontab when it changes. Restart it to apply `config.toml` changes. Jobs already started survive a supervisor exit. `hc --keep` does not rerun programs. Both `check` and `serve` also accept an explicit crontab path.
 
 On macOS, use manual `serve` only for testing, and stop the LaunchAgent first with `herdr-cron daemon uninstall`. Only one scheduler can use a state directory at a time.
 
@@ -115,13 +114,14 @@ Relative paths in the file resolve from its directory. Set `hc_session` or `hc_s
 
 The LaunchAgent uses the resolved `hc` path, your home, and the relevant XDG and Core settings. It doesn't activate mise or read a shell profile. If the scheduler starts Core, jobs may get only the `hc` directory and standard macOS directories on `PATH`. Use absolute tool paths or set `PATH` in your job scripts.
 
-`daemon restart` applies changes to the crontab and `config.toml`. The LaunchAgent also records the `hc` path and Core settings. If `doctor` reports that the LaunchAgent does not match your settings (for example, after changing `hc`, `hc_session`, or `hc_socket`), run `herdr-cron daemon install` again. An unchanged install leaves a running scheduler alone. Run `daemon install` from the installed copy in `~/.local/bin`, not from a build directory.
+`daemon restart` applies changes to `config.toml`. It checks the crontab first; if the crontab has errors, the running scheduler is left alone. The LaunchAgent also records the `hc` path and Core settings. If `doctor` reports that the LaunchAgent does not match your settings (for example, after changing `hc`, `hc_session`, or `hc_socket`), run `herdr-cron daemon install` again. An unchanged install leaves a running scheduler alone. Run `daemon install` from the installed copy in `~/.local/bin`, not from a build directory.
 
 ## Crontab rules
 
 - Five time fields followed by a `/bin/sh -c` command. Blank lines and full-line comments are ignored. Lists, ranges, steps, month and weekday names, and Sunday as `0` or `7` are supported. When both day fields are restricted, either may match.
 - Timezone comes from `--timezone`, `config.toml`, `TZ`, then the system timezone. Use an IANA name such as `America/New_York`. A skipped local time never fires. A repeated local time can fire twice, once per UTC instant, subject to overlap policy.
 - No special `@` schedules, crontab environment assignments, or unescaped `%` stdin syntax. Use `\%` for a literal `%`. Identical job lines are rejected. A job's schedule fields and command define its identity, independent of line order. Editing either creates a new job identity.
+- Edits apply while the scheduler runs (see quick start step 5). Deleting the crontab leaves the running scheduler with no jobs; it won't start again until the crontab exists.
 - Jobs start in `$HOME` unless `cwd` or `serve --cwd` is set, and get Herdr Core’s environment. Keep credentials out of commands: command text appears in supervisor logs and local history.
 
 ## Runs and recovery
@@ -138,7 +138,7 @@ The LaunchAgent uses the resolved `hc` path, your home, and the relevant XDG and
 mise run build          # target/debug/herdr-cron
 mise run build-release  # target/release/herdr-cron
 mise run tests          # Unit and CLI tests
-mise run tests-e2e      # Real Core test
+mise run tests-e2e      # Slow tests: crontab reload and real Core
 mise run tests-all      # Both
 ```
 

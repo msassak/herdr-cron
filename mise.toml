@@ -22,8 +22,8 @@ description = "Run unit and CLI tests"
 run = "cargo test --locked"
 
 [tasks.tests-e2e]
-description = "Run the isolated Herdr Core test"
-run = "cargo test --locked real_core_recovers_and_collects_two_runs -- --ignored"
+description = "Run the slow tests: crontab reload and the isolated Herdr Core test"
+run = "cargo test --locked -- --ignored"
 
 [tasks.tests-all]
 description = "Run unit, CLI, and end-to-end tests"
