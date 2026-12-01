@@ -64,6 +64,7 @@ You need:
 | List job terminals | `hc ls --all --label herdr-cron=true` |
 | Watch a running job | `hc attach <terminal>` (Ctrl+\ detaches) |
 | Apply `config.toml` changes or an upgrade | `herdr-cron daemon restart` |
+| Pause scheduling | `herdr-cron daemon stop` |
 | Health check | `herdr-cron doctor` |
 
 `doctor` checks your settings, whether the agent starts at login, and whether it is running now. It suggests fixes without changing anything. It uses color in a terminal; set `NO_COLOR=1` for plain text.
@@ -75,6 +76,15 @@ git pull
 mise run install
 herdr-cron daemon restart
 ```
+
+## Stop and start
+
+```sh
+herdr-cron daemon stop      # stop scheduling; jobs already running continue
+herdr-cron daemon restart   # start it again
+```
+
+`daemon stop` leaves the LaunchAgent installed and enabled, so the scheduler also starts again with `daemon install` or at the next desktop login. To keep it off across logins, uninstall it.
 
 ## Uninstall
 

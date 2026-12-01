@@ -109,10 +109,27 @@ pub fn install(spec: &AgentSpec) -> Result<bool> {
     install_with(&System, login_uid()?, spec)
 }
 
-/// Restarts the loaded agent so `serve` rereads the crontab and settings. Returns after launchd
-/// reports a new process running. Never touches a service herdr-cron does not manage.
-pub fn restart(home: &Path) -> Result<()> {
+/// Restarts the loaded agent, or starts it if stopped, so `serve` rereads the crontab and
+/// settings. Returns after launchd reports a new process running; true if one was replaced.
+/// Never touches a service herdr-cron does not manage.
+pub fn restart(home: &Path) -> Result<bool> {
     restart_with(&System, login_uid()?, home)
+}
+
+/// Outcome of `stop`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Stop {
+    Stopped,
+    /// Nothing was running; the reason says why.
+    NotRunning(String),
+}
+
+/// Asks the running scheduler to exit cleanly (SIGTERM) and waits until it has. The plist and
+/// launchd's enable/disable state are unchanged, so the agent stays loaded and starts again on
+/// `restart`, `install`, or the next desktop login. Never touches a service herdr-cron does not
+/// manage.
+pub fn stop(home: &Path) -> Result<Stop> {
+    stop_with(&System, login_uid()?, home)
 }
 
 /// The build output directory (such as Cargo's `target/`) that holds `program`, if any. A rebuild
@@ -1063,7 +1080,7 @@ fn verify_running(
 // ---------------------------------------------------------------------------------------------
 // Restart
 
-fn restart_with(launchd: &impl Launchd, uid: u32, home: &Path) -> Result<()> {
+fn restart_with(launchd: &impl Launchd, uid: u32, home: &Path) -> Result<bool> {
     let plist = plist_path(home);
     let log = log_path(home);
     let disk = read_disk(&plist, uid).with_context(|| format!("inspect {}", plist.display()))?;
@@ -1106,7 +1123,111 @@ fn restart_with(launchd: &impl Launchd, uid: u32, home: &Path) -> Result<()> {
         &log,
         Start::Replacing(previous.as_deref()),
     )?;
-    Ok(())
+    Ok(previous.is_some())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stop
+
+/// Polls while waiting for a stopped scheduler to exit; it may be partway through talking to Core.
+const STOP_POLLS: u32 = 40;
+
+fn stop_with(launchd: &impl Launchd, uid: u32, home: &Path) -> Result<Stop> {
+    let plist = plist_path(home);
+    let log = log_path(home);
+    let disk = read_disk(&plist, uid).with_context(|| format!("inspect {}", plist.display()))?;
+    if let Disk::Foreign(why) = &disk {
+        bail!(
+            "refusing to stop {}: {} is not managed by herdr-cron ({why})",
+            target(uid),
+            plist.display()
+        );
+    }
+    let loaded = match query(launchd, uid) {
+        Service::Loaded(loaded) => {
+            ensure_ours(&loaded, &plist, uid)?;
+            ensure_owned_disk(&disk, &plist, uid)?;
+            loaded
+        }
+        Service::NotLoaded => return Ok(Stop::NotRunning("the agent is not loaded".into())),
+        Service::NoGui => {
+            return Ok(Stop::NotRunning(format!(
+                "uid {uid} has no desktop login session"
+            )));
+        }
+        Service::Unknown(why) => bail!(
+            "cannot tell whether {} is running ({why}); nothing was stopped",
+            target(uid)
+        ),
+    };
+    let pid = match runtime_of(&loaded, &log) {
+        (Runtime::Running, _) => loaded.pid,
+        (Runtime::Stopped, detail) => return Ok(Stop::NotRunning(detail.join("; "))),
+        (Runtime::Failed, _) if loaded.state.as_deref() == Some("spawn scheduled") => bail!(
+            "{} failed and launchd will restart it shortly; see {}. Run `herdr-cron daemon uninstall` to keep it from starting",
+            target(uid),
+            log.display()
+        ),
+        (Runtime::Failed, detail) => return Ok(Stop::NotRunning(detail.join("; "))),
+        (Runtime::NoGui | Runtime::Unverifiable, detail) => bail!(
+            "cannot tell whether {} is running ({}); nothing was stopped",
+            target(uid),
+            detail.join("; ")
+        ),
+    };
+    let reply = launchctl(launchd, &["kill".into(), "SIGTERM".into(), target(uid)])?;
+    ensure!(
+        reply.success(),
+        "`launchctl kill SIGTERM {}` failed ({})",
+        target(uid),
+        reply.summary()
+    );
+    verify_stopped(launchd, uid, &plist, &log, pid.as_deref())?;
+    Ok(Stop::Stopped)
+}
+
+/// Waits for the process with `pid` to exit cleanly. A different pid or a failed exit means
+/// launchd restarts (or has restarted) the scheduler, so the stop did not hold.
+fn verify_stopped(
+    launchd: &impl Launchd,
+    uid: u32,
+    plist: &Path,
+    log: &Path,
+    pid: Option<&str>,
+) -> Result<()> {
+    let mut last = String::new();
+    for _ in 0..STOP_POLLS {
+        launchd.pause();
+        match query(launchd, uid) {
+            Service::Loaded(loaded) => {
+                ensure_ours(&loaded, plist, uid)?;
+                match runtime_of(&loaded, log) {
+                    (Runtime::Running, _) if loaded.pid.as_deref() == pid => {
+                        last = "the process has not exited yet".into();
+                    }
+                    (Runtime::Running, _) => bail!(
+                        "{} exited, but launchd started it again; see {}",
+                        target(uid),
+                        log.display()
+                    ),
+                    (Runtime::Stopped, _) => return Ok(()),
+                    (Runtime::Failed, detail) => bail!(
+                        "{} did not exit cleanly, so launchd will restart it: {}",
+                        target(uid),
+                        detail.join("; ")
+                    ),
+                    (_, detail) => last = detail.join("; "),
+                }
+            }
+            Service::NotLoaded | Service::NoGui => return Ok(()),
+            Service::Unknown(why) => last = why,
+        }
+    }
+    bail!(
+        "{} did not stop ({last}); see {}",
+        target(uid),
+        log.display()
+    )
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2037,7 +2158,7 @@ mod tests {
 
     // -- restart flows
 
-    fn restart(env: &Env, steps: Vec<(String, Reply)>) -> Result<()> {
+    fn restart(env: &Env, steps: Vec<(String, Reply)>) -> Result<bool> {
         let fake = Fake::new(steps);
         let result = restart_with(&fake, env.uid, &env.spec.home);
         fake.done();
@@ -2049,23 +2170,45 @@ mod tests {
         let env = Env::new();
         env.write_current();
         let old = env.print("running", "\tpid = 9\n");
-        restart(
-            &env,
-            vec![
-                step("print $T", old.clone()),
-                step("kickstart -k $T", ok()),
-                step("print $T", old),
-                step(
-                    "print $T",
-                    env.print(
-                        "not running",
-                        "\tlast terminating signal = Terminated: 15\n",
+        assert!(
+            restart(
+                &env,
+                vec![
+                    step("print $T", old.clone()),
+                    step("kickstart -k $T", ok()),
+                    step("print $T", old),
+                    step(
+                        "print $T",
+                        env.print(
+                            "not running",
+                            "\tlast terminating signal = Terminated: 15\n",
+                        ),
                     ),
-                ),
-                step("print $T", env.print("running", "\tpid = 10\n")),
-            ],
-        )
-        .unwrap();
+                    step("print $T", env.print("running", "\tpid = 10\n")),
+                ],
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn restart_starts_a_stopped_agent() {
+        let env = Env::new();
+        env.write_current();
+        assert!(
+            !restart(
+                &env,
+                vec![
+                    step(
+                        "print $T",
+                        env.print("not running", "\tlast exit code = 0\n")
+                    ),
+                    step("kickstart -k $T", ok()),
+                    step("print $T", env.print("running", "\tpid = 10\n")),
+                ],
+            )
+            .unwrap()
+        );
     }
 
     #[test]
@@ -2114,6 +2257,129 @@ mod tests {
         expect(vec![step("print $T", other)], "left untouched");
         fs::write(env.plist(), "hand edited").unwrap();
         expect(vec![], "refusing to restart");
+    }
+
+    // -- stop flows
+
+    fn stop(env: &Env, steps: Vec<(String, Reply)>) -> Result<Stop> {
+        let fake = Fake::new(steps);
+        let result = stop_with(&fake, env.uid, &env.spec.home);
+        fake.done();
+        result
+    }
+
+    #[test]
+    fn stop_signals_and_waits_for_a_clean_exit() {
+        let env = Env::new();
+        env.write_current();
+        let running = env.print("running", "\tpid = 9\n");
+        let stopped = stop(
+            &env,
+            vec![
+                step("print $T", running.clone()),
+                step("kill SIGTERM $T", ok()),
+                step("print $T", running),
+                step(
+                    "print $T",
+                    env.print("not running", "\tlast exit code = 0\n"),
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(stopped, Stop::Stopped);
+        let written = fs::read(env.plist()).unwrap();
+        assert_eq!(written, env.written(), "stop must not rewrite the plist");
+    }
+
+    #[test]
+    fn stop_without_a_running_process_does_nothing() {
+        let env = Env::new();
+        env.write_current();
+        for steps in [
+            vec![step("print $T", not_loaded())],
+            vec![step("print $T", no_gui())],
+            vec![step(
+                "print $T",
+                env.print("not running", "\tlast exit code = 0\n"),
+            )],
+            vec![step(
+                "print $T",
+                env.print("not running", "\tlast exit code = 1\n"),
+            )],
+        ] {
+            assert!(matches!(stop(&env, steps).unwrap(), Stop::NotRunning(_)));
+        }
+    }
+
+    #[test]
+    fn stop_fails_when_launchd_restarts_the_scheduler() {
+        let env = Env::new();
+        env.write_current();
+        let running = env.print("running", "\tpid = 9\n");
+        let expect = |after: Reply, text: &str| {
+            let error = stop(
+                &env,
+                vec![
+                    step("print $T", running.clone()),
+                    step("kill SIGTERM $T", ok()),
+                    step("print $T", after),
+                ],
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains(text), "{error}");
+        };
+        expect(
+            env.print("spawn scheduled", "\tlast exit code = 1\n"),
+            "did not exit cleanly",
+        );
+        expect(env.print("running", "\tpid = 10\n"), "started it again");
+        let error = stop(
+            &env,
+            vec![step(
+                "print $T",
+                env.print("spawn scheduled", "\tlast exit code = 1\n"),
+            )],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("daemon uninstall"), "{error}");
+        let steps = [
+            step("print $T", running.clone()),
+            step("kill SIGTERM $T", ok()),
+        ]
+        .into_iter()
+        .chain((0..STOP_POLLS).map(|_| step("print $T", running.clone())))
+        .collect();
+        let error = stop(&env, steps).unwrap_err().to_string();
+        assert!(error.contains("did not stop"), "{error}");
+    }
+
+    #[test]
+    fn stop_never_touches_a_foreign_or_uncertain_service() {
+        let env = Env::new();
+        let expect = |steps, text: &str| {
+            let error = stop(&env, steps).unwrap_err().to_string();
+            assert!(error.contains(text), "{error}");
+        };
+        expect(
+            vec![step("print $T", env.print("running", "\tpid = 9\n"))],
+            "no managed plist",
+        );
+        env.write_current();
+        expect(
+            vec![step("print $T", reply(1, "", "?"))],
+            "nothing was stopped",
+        );
+        let other = printed(
+            Path::new("/Library/LaunchAgents/other.plist"),
+            &env.spec.program,
+            "running",
+            "\tpid = 9\n",
+        );
+        expect(vec![step("print $T", other)], "left untouched");
+        fs::write(env.plist(), "hand edited").unwrap();
+        expect(vec![], "refusing to stop");
     }
 
     // -- uninstall flows

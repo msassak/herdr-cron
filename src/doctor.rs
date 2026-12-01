@@ -587,7 +587,7 @@ fn runtime_finding(runtime: Runtime, startup: Startup, log: &Path) -> Finding {
             s,
             "scheduler enabled but not running",
             format!(
-                "read {}; then rerun `herdr-cron daemon install` to start it",
+                "start it with `herdr-cron daemon restart`; if you did not stop it with `herdr-cron daemon stop`, read {} first",
                 log.display()
             ),
         ),

@@ -497,6 +497,7 @@ pub fn serve(
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
+    log::info!("stopped; jobs already running continue");
     Ok(())
 }
 

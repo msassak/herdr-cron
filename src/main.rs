@@ -72,8 +72,10 @@ enum Command {
 enum DaemonAction {
     /// Install and start the LaunchAgent. At later logins, launchd starts it.
     Install,
-    /// Restart the scheduler so it rereads config.toml and the crontab now.
+    /// Restart the scheduler, or start it if stopped, so it rereads config.toml and the crontab.
     Restart,
+    /// Stop the running scheduler until restart, install, or the next desktop login.
+    Stop,
     /// Remove the LaunchAgent, keeping config, logs, and history.
     Uninstall,
 }
@@ -91,6 +93,14 @@ fn no_login_overrides(state_dir: Option<PathBuf>, timezone: Option<Tz>) -> Resul
         "set state_dir and timezone in config.toml for the login service"
     );
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn login_home() -> Result<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .context("HOME must name an absolute path")
 }
 
 fn print_check(jobs: &[schedule::Job], zone: Tz, count: u32, now: DateTime<Utc>) {
@@ -254,8 +264,29 @@ fn run(cli: Cli) -> Result<()> {
             settings
                 .jobs()
                 .context("crontab has errors; the running scheduler was not restarted")?;
-            daemon::restart(&settings.home)?;
-            println!("Scheduler restarted with the current crontab.");
+            if daemon::restart(&settings.home)? {
+                println!("Scheduler restarted with the current crontab.");
+            } else {
+                println!("Scheduler started with the current crontab.");
+            }
+        }
+        #[cfg(target_os = "macos")]
+        Command::Daemon {
+            action: DaemonAction::Stop,
+        } => {
+            // Like uninstall, stopping must work with a broken config.
+            no_login_overrides(cli.state_dir, cli.timezone)?;
+            match daemon::stop(&login_home()?)? {
+                daemon::Stop::Stopped => {
+                    println!("Scheduler stopped. Jobs already running continue.");
+                    println!(
+                        "It starts again with `herdr-cron daemon restart` or at the next desktop login."
+                    );
+                }
+                daemon::Stop::NotRunning(why) => {
+                    println!("Scheduler is not running ({why}). Nothing changed.")
+                }
+            }
         }
         #[cfg(target_os = "macos")]
         Command::Daemon {
@@ -263,11 +294,7 @@ fn run(cli: Cli) -> Result<()> {
         } => {
             // Uninstall must work even with a broken or missing config.
             no_login_overrides(cli.state_dir, cli.timezone)?;
-            let home = std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .context("HOME must name an absolute path")?;
-            if daemon::uninstall(&home)? {
+            if daemon::uninstall(&login_home()?)? {
                 println!("LaunchAgent removed. Config, logs, and history kept.");
             } else {
                 println!("No herdr-cron LaunchAgent installed.");
