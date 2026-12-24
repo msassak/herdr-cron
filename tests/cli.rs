@@ -339,3 +339,236 @@ fn serve_reloads_a_valid_crontab_and_warns_until_an_invalid_one_is_fixed() -> an
     assert!(!after.contains(" WARN: "), "{text}");
     Ok(())
 }
+
+#[test]
+fn check_json_emits_schedule_with_utc_timestamps() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let crontab = dir.path().join("crontab");
+    fs::write(&crontab, "# sample\n*/15 * * * * echo hello\n")?;
+    let result = cli(dir.path())
+        .args([
+            "check",
+            "--json",
+            "--timezone",
+            "America/New_York",
+            "--next",
+            "2",
+        ])
+        .arg(&crontab)
+        .output()?;
+    assert!(result.status.success(), "{result:?}");
+    assert!(result.stderr.is_empty(), "{result:?}");
+    let value: serde_json::Value = serde_json::from_slice(&result.stdout)?;
+    assert_eq!(value["crontab"], crontab.to_string_lossy().as_ref());
+    assert_eq!(value["timezone"], "America/New_York");
+    let jobs = value["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0]["line"], 2);
+    assert_eq!(jobs[0]["command"], "echo hello");
+    assert!(jobs[0]["id"].as_str().is_some_and(|s| !s.is_empty()));
+    let next = jobs[0]["next"].as_array().unwrap();
+    assert_eq!(next.len(), 2);
+    for ts in next {
+        let s = ts.as_str().unwrap();
+        assert!(s.ends_with('Z'), "expected UTC RFC 3339: {s}");
+        let parsed = chrono::DateTime::parse_from_rfc3339(s)?;
+        assert_eq!(parsed.timestamp() % 900, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn check_json_errors_emit_hc_error_json_on_stderr() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let crontab = dir.path().join("crontab");
+    fs::write(&crontab, "61 * * * * echo bad\n")?;
+    let result = cli(dir.path())
+        .args(["check", "--json", "--timezone", "UTC"])
+        .arg(&crontab)
+        .output()?;
+    assert!(!result.status.success(), "{result:?}");
+    assert!(result.stdout.is_empty(), "{result:?}");
+    let err: serde_json::Value = serde_json::from_slice(&result.stderr)?;
+    assert_eq!(err["error"]["kind"], "crontab");
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("line 1: minute field")),
+        "{err}"
+    );
+
+    let config = dir.path().join(".config/herdr-cron");
+    fs::create_dir_all(&config)?;
+    fs::write(config.join("config.toml"), "not valid TOML")?;
+    let result = cli(dir.path()).args(["check", "--json"]).output()?;
+    assert!(!result.status.success(), "{result:?}");
+    assert!(result.stdout.is_empty(), "{result:?}");
+    let err: serde_json::Value = serde_json::from_slice(&result.stderr)?;
+    assert_eq!(err["error"]["kind"], "config");
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .is_some_and(|m| !m.is_empty())
+    );
+    Ok(())
+}
+
+#[test]
+fn history_json_returns_empty_without_state_and_formats_runs() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let state_dir = dir.path().join("state");
+    let result = cli(dir.path())
+        .args(["history", "--json", "--state-dir"])
+        .arg(&state_dir)
+        .output()?;
+    assert!(result.status.success(), "{result:?}");
+    assert!(result.stderr.is_empty(), "{result:?}");
+    assert!(!state_dir.exists());
+    let value: serde_json::Value = serde_json::from_slice(&result.stdout)?;
+    assert_eq!(value, serde_json::json!({ "runs": [] }));
+
+    // Seed a run directly in SQLite and verify JSON output.
+    fs::create_dir_all(&state_dir)?;
+    let db = rusqlite::Connection::open(state_dir.join("runs.sqlite3"))?;
+    db.execute_batch(
+        "CREATE TABLE runs (
+            job_id TEXT NOT NULL,
+            scheduled INTEGER NOT NULL,
+            command TEXT NOT NULL,
+            state TEXT NOT NULL,
+            terminal TEXT,
+            started INTEGER,
+            finished INTEGER,
+            exit_code INTEGER,
+            signal INTEGER,
+            output TEXT,
+            detail TEXT,
+            PRIMARY KEY (job_id, scheduled)
+        );
+        INSERT INTO runs VALUES (
+            'job1', 1776000000, 'echo hi', 'succeeded', 't4',
+            1776000001, 1776000002, 0, NULL, 'hi\n', NULL
+        );",
+    )?;
+    drop(db);
+
+    let result = cli(dir.path())
+        .args(["history", "--json", "--limit", "5", "--state-dir"])
+        .arg(&state_dir)
+        .output()?;
+    assert!(result.status.success(), "{result:?}");
+    assert!(result.stderr.is_empty(), "{result:?}");
+    let value: serde_json::Value = serde_json::from_slice(&result.stdout)?;
+    let runs = value["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["job"], "job1");
+    assert_eq!(runs[0]["state"], "succeeded");
+    assert_eq!(runs[0]["command"], "echo hi");
+    assert_eq!(runs[0]["terminal"], "t4");
+    assert_eq!(runs[0]["exit_code"], 0);
+    assert_eq!(runs[0]["signal"], serde_json::Value::Null);
+    assert_eq!(runs[0]["detail"], serde_json::Value::Null);
+    assert_eq!(runs[0]["output"], "hi\n");
+    assert!(runs[0]["scheduled"].as_str().unwrap().ends_with('Z'));
+    assert!(runs[0]["started"].as_str().unwrap().ends_with('Z'));
+    assert!(runs[0]["finished"].as_str().unwrap().ends_with('Z'));
+    Ok(())
+}
+
+#[test]
+fn history_json_broken_config_emits_error_json() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = dir.path().join(".config/herdr-cron");
+    fs::create_dir_all(&config)?;
+    fs::write(config.join("config.toml"), "not valid TOML")?;
+    let result = cli(dir.path()).args(["history", "--json"]).output()?;
+    assert!(!result.status.success(), "{result:?}");
+    assert!(result.stdout.is_empty(), "{result:?}");
+    let err: serde_json::Value = serde_json::from_slice(&result.stderr)?;
+    assert_eq!(err["error"]["kind"], "config");
+    Ok(())
+}
+
+#[test]
+fn status_fails_when_config_is_missing_or_broken() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+
+    // Missing config.toml: human mode prints plain text on stderr.
+    let result = cli(dir.path()).env("TZ", "UTC").arg("status").output()?;
+    assert!(!result.status.success(), "{result:?}");
+    assert!(result.stdout.is_empty(), "{result:?}");
+    let stderr = String::from_utf8(result.stderr)?;
+    assert!(stderr.starts_with("herdr-cron: "), "{stderr}");
+    assert!(stderr.contains("config file not found"), "{stderr}");
+
+    // Missing config.toml: JSON mode prints hc-shaped error on stderr.
+    let result = cli(dir.path())
+        .env("TZ", "UTC")
+        .args(["status", "--json"])
+        .output()?;
+    assert!(!result.status.success(), "{result:?}");
+    assert!(result.stdout.is_empty(), "{result:?}");
+    let err: serde_json::Value = serde_json::from_slice(&result.stderr)?;
+    assert_eq!(err["error"]["kind"], "config");
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("config file not found")),
+        "{err}"
+    );
+
+    // Broken config.toml: JSON mode prints hc-shaped error on stderr.
+    let config = dir.path().join(".config/herdr-cron");
+    fs::create_dir_all(&config)?;
+    fs::write(config.join("config.toml"), "not valid TOML")?;
+    let result = cli(dir.path())
+        .env("TZ", "UTC")
+        .args(["status", "--json"])
+        .output()?;
+    assert!(!result.status.success(), "{result:?}");
+    assert!(result.stdout.is_empty(), "{result:?}");
+    let err: serde_json::Value = serde_json::from_slice(&result.stderr)?;
+    assert_eq!(err["error"]["kind"], "config");
+    Ok(())
+}
+
+#[test]
+fn status_reports_human_and_json_with_valid_config() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = tempfile::tempdir()?;
+    let config = home.path().join(".config/herdr-cron");
+    fs::create_dir_all(&config)?;
+    fs::write(config.join("config.toml"), "timezone = \"UTC\"\n")?;
+    // Invalid crontab should not stop status from reporting scheduler state.
+    fs::write(config.join("crontab"), "61 * * * * echo invalid\n")?;
+    let hc = home.path().join("hc");
+    fs::write(&hc, "#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(&hc, fs::Permissions::from_mode(0o700))?;
+
+    let human = cli(home.path())
+        .env("HERDR_CRON_HC", &hc)
+        .arg("status")
+        .output()?;
+    assert!(human.status.success(), "{human:?}");
+    let text = String::from_utf8(human.stdout)?;
+    assert!(text.contains("runtime: "), "{text}");
+    assert!(text.contains("startup: "), "{text}");
+
+    let json_out = cli(home.path())
+        .env("HERDR_CRON_HC", &hc)
+        .args(["status", "--json"])
+        .output()?;
+    assert!(json_out.status.success(), "{json_out:?}");
+    assert!(json_out.stderr.is_empty(), "{json_out:?}");
+    let value: serde_json::Value = serde_json::from_slice(&json_out.stdout)?;
+    if cfg!(target_os = "macos") {
+        assert_eq!(value["startup"], "missing");
+        assert!(value["runtime"].as_str().is_some());
+    } else {
+        assert_eq!(value["startup"], "unmanaged");
+        assert_eq!(value["runtime"], "unmanaged");
+    }
+    assert!(value["detail"].is_array());
+    Ok(())
+}

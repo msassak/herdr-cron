@@ -8,6 +8,7 @@
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use plist::{Dictionary, Value};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -71,7 +72,8 @@ pub struct Inspection {
 }
 
 /// Whether the agent will start at the next desktop login.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Startup {
     /// No plist.
     Missing,
@@ -86,7 +88,8 @@ pub enum Startup {
 }
 
 /// What launchd reports right now in the GUI domain.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Runtime {
     Running,
     /// Not loaded, never exited, or last exited successfully.

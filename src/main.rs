@@ -6,13 +6,15 @@ mod doctor;
 mod hc;
 mod ledger;
 mod logging;
+mod output;
 mod schedule;
 mod supervisor;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use clap::{Parser, Subcommand};
+use output::{CliError, ErrorKind, WithKind as _};
 use std::{
     path::{Path, PathBuf},
     process::ExitCode,
@@ -42,6 +44,9 @@ enum Command {
         /// Upcoming times per job.
         #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..=20))]
         next: u32,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Run the scheduler in the foreground.
     Serve {
@@ -55,6 +60,15 @@ enum Command {
     History {
         #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=1_000))]
         limit: u32,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the current scheduler service status without changing anything.
+    Status {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Check the schedule, login setup, and current service state without changing them.
     #[cfg(target_os = "macos")]
@@ -78,6 +92,17 @@ enum DaemonAction {
     Stop,
     /// Remove the LaunchAgent, keeping config, logs, and history.
     Uninstall,
+}
+
+impl Command {
+    fn is_json(&self) -> bool {
+        matches!(
+            self,
+            Self::Check { json: true, .. }
+                | Self::History { json: true, .. }
+                | Self::Status { json: true }
+        )
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -123,14 +148,25 @@ fn stamp(time: i64) -> String {
     DateTime::from_timestamp(time, 0).map_or_else(|| time.to_string(), |time| time.to_rfc3339())
 }
 
-fn print_history(dir: &Path, limit: u32) -> Result<()> {
-    if !dir.join(ledger::DATABASE_NAME).try_exists()? {
-        println!("No runs recorded.");
-        return Ok(());
+fn load_history(dir: &Path, limit: u32) -> Result<Vec<ledger::Run>, CliError> {
+    if !dir
+        .join(ledger::DATABASE_NAME)
+        .try_exists()
+        .context("check history database")
+        .with_kind(ErrorKind::State)?
+    {
+        return Ok(Vec::new());
     }
-    let runs = ledger::Ledger::open_history(dir)?.recent(limit)?;
+    ledger::Ledger::open_history(dir)
+        .with_kind(ErrorKind::State)?
+        .recent(limit)
+        .with_kind(ErrorKind::State)
+}
+
+fn print_history(runs: Vec<ledger::Run>) {
     if runs.is_empty() {
         println!("No runs recorded.");
+        return;
     }
     for run in runs {
         println!(
@@ -164,10 +200,54 @@ fn print_history(dir: &Path, limit: u32) -> Result<()> {
             }
         }
     }
-    Ok(())
 }
 
-fn run(cli: Cli) -> Result<()> {
+fn inspect_status(
+    state_dir: Option<PathBuf>,
+    timezone: Option<Tz>,
+) -> Result<output::StatusReport, CliError> {
+    #[cfg(target_os = "macos")]
+    let settings = login_settings(state_dir, timezone).with_kind(ErrorKind::Config)?;
+    #[cfg(not(target_os = "macos"))]
+    let settings = config::Settings::load(config::Overrides {
+        state_dir,
+        timezone,
+        ..Default::default()
+    })
+    .with_kind(ErrorKind::Config)?;
+
+    if !settings
+        .config_path
+        .try_exists()
+        .with_context(|| format!("inspect {}", settings.config_path.display()))
+        .with_kind(ErrorKind::Config)?
+    {
+        return Err(CliError::new(
+            ErrorKind::Config,
+            anyhow!("config file not found: {}", settings.config_path.display()),
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let hc = settings.hc_executable().with_kind(ErrorKind::Config)?;
+        let program = std::env::current_exe()
+            .context("locate herdr-cron executable")
+            .with_kind(ErrorKind::Config)?;
+        let spec = daemon::AgentSpec {
+            home: settings.home.clone(),
+            program,
+            environment: settings.service_env(&hc),
+        };
+        Ok(output::StatusReport::from(daemon::inspect(&spec)))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(output::StatusReport::unmanaged())
+    }
+}
+
+fn run(cli: Cli) -> Result<(), CliError> {
     match cli.command {
         Command::Init => match config::init()? {
             config::Init::Created { config, crontab } => {
@@ -185,14 +265,35 @@ fn run(cli: Cli) -> Result<()> {
                 println!("Next: preview the schedule with `herdr-cron check`.");
             }
         },
-        Command::Check { crontab, next } => {
+        Command::Check {
+            crontab,
+            next,
+            json,
+        } => {
             let settings = config::Settings::load(config::Overrides {
                 crontab,
                 state_dir: cli.state_dir,
                 timezone: cli.timezone,
                 ..Default::default()
-            })?;
-            print_check(&settings.jobs()?, settings.timezone, next, Utc::now());
+            })
+            .with_kind(ErrorKind::Config)?;
+            let jobs = settings.jobs().with_kind(ErrorKind::Crontab)?;
+            let now = Utc::now();
+            if json {
+                let report = output::CheckReport::from_jobs(
+                    &settings.crontab,
+                    &jobs,
+                    settings.timezone,
+                    next,
+                    now,
+                );
+                println!(
+                    "{}",
+                    serde_json::to_string(&report).context("serialize check report")?
+                );
+            } else {
+                print_check(&jobs, settings.timezone, next, now);
+            }
         }
         Command::Serve { crontab, cwd } => {
             let settings = config::Settings::load(config::Overrides {
@@ -209,11 +310,13 @@ fn run(cli: Cli) -> Result<()> {
             let work_dir = settings.cwd.canonicalize().with_context(|| {
                 format!("resolve job working directory {}", settings.cwd.display())
             })?;
-            ensure!(
-                work_dir.is_dir(),
-                "job working directory is not a directory: {}",
-                work_dir.display()
-            );
+            if !work_dir.is_dir() {
+                return Err(anyhow!(
+                    "job working directory is not a directory: {}",
+                    work_dir.display()
+                )
+                .into());
+            }
             let core =
                 hc::Hc::new(settings.hc_executable()?.into_os_string()).with_env(settings.core_env);
             supervisor::serve(
@@ -225,8 +328,29 @@ fn run(cli: Cli) -> Result<()> {
                 settings.timezone,
             )?;
         }
-        Command::History { limit } => {
-            print_history(&config::history_state_dir(cli.state_dir)?, limit)?
+        Command::History { limit, json } => {
+            let dir = config::history_state_dir(cli.state_dir).with_kind(ErrorKind::Config)?;
+            let runs = load_history(&dir, limit)?;
+            if json {
+                let report = output::HistoryReport::from_runs(runs);
+                println!(
+                    "{}",
+                    serde_json::to_string(&report).context("serialize history report")?
+                );
+            } else {
+                print_history(runs);
+            }
+        }
+        Command::Status { json } => {
+            let report = inspect_status(cli.state_dir, cli.timezone)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&report).context("serialize status report")?
+                );
+            } else {
+                print!("{}", report.render_human());
+            }
         }
         #[cfg(target_os = "macos")]
         Command::Doctor => {
@@ -307,6 +431,7 @@ fn run(cli: Cli) -> Result<()> {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let is_serve = matches!(cli.command, Command::Serve { .. });
+    let is_json = cli.command.is_json();
     if is_serve {
         logging::init();
     }
@@ -315,11 +440,15 @@ fn main() -> ExitCode {
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) if is_serve => {
-            log::error!("{error:#}");
+            log::error!("{:#}", error.source);
+            ExitCode::FAILURE
+        }
+        Err(error) if is_json => {
+            eprintln!("{}", error.to_json());
             ExitCode::FAILURE
         }
         Err(error) => {
-            let diagnostic = format!("herdr-cron: {error:#}");
+            let diagnostic = format!("herdr-cron: {:#}", error.source);
             #[cfg(target_os = "macos")]
             let diagnostic = if is_doctor {
                 doctor::style_error(&diagnostic)
