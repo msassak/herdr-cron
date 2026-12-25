@@ -143,6 +143,32 @@ The LaunchAgent uses the resolved `hc` path, your home, and the relevant XDG and
 - Supervisor logs go to stderr and prefix each line with a UTC timestamp, `herdr-cron`, and a level. Run messages show the command, scheduled time (UTC), terminal ID, and exit status. Job output stays in `history`. For manual `serve`, set `RUST_LOG` to change the default level (`info`).
 - `history` shows the terminal ID, exit result and output tail (up to 1,000 scrollback lines plus the screen, capped at 64 KiB). It is not a raw stdout/stderr log. The supervisor removes finished terminals only after saving the result. Run history is not automatically pruned.
 
+## Herdr app mod
+
+A read-only sidebar section for [Herdr.app](https://herdr.dev) lives in `mod/` (`mod/mods/herdr-cron`, `mod/RECIPE.md`, `mod/preview.png`). It shows scheduler status, live `herdr-cron` jobs (click to peek), the crontab schedule, the next run of each job, and the last 5 runs with expandable output tails.
+
+### Install the mod
+
+1. Install the latest `herdr-cron` binary (`mise run install`).
+2. Copy (or symlink for development) the mod folder into Herdr's mods directory:
+
+   ```sh
+   ln -s "$PWD/mod/mods/herdr-cron" ~/.config/herdr-app/mods/herdr-cron
+   herdr-app check ~/.config/herdr-app/mods/herdr-cron
+   ```
+
+3. Clone the shipped `main` layout if you haven't already:
+
+   ```sh
+   herdr-app do layout.clone '{"name":"main","as":"main-copy"}'
+   ```
+
+4. Add the `cron` block as the last child of `sidebar-lists` (directly above `sidebar-footer`) in `~/.config/herdr-app/layouts/main-copy.json`:
+
+   ```json
+   { "id": "cron", "type": "block", "size": { "px": 37 }, "content": { "mod": "herdr-cron" } }
+   ```
+
 ## Development
 
 ```sh
@@ -151,6 +177,7 @@ mise run build-release  # target/release/herdr-cron
 mise run tests          # Unit and CLI tests
 mise run tests-e2e      # Slow tests: crontab reload and real Core
 mise run tests-all      # Both
+mise run mod-check      # Validate the Herdr app mod
 ```
 
 The real Core test creates and stops its own instance with a private socket and scratch state.

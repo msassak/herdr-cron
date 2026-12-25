@@ -28,3 +28,7 @@ run = "cargo test --locked -- --ignored"
 [tasks.tests-all]
 description = "Run unit, CLI, and end-to-end tests"
 run = "cargo test --locked -- --include-ignored"
+
+[tasks.mod-check]
+description = "Check the Herdr app mod with herdr-app check"
+run = "herdr-app check mod/mods/herdr-cron"

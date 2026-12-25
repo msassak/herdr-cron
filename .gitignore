@@ -1,1 +1,3 @@
 /target
+mod/mods/*/gpui-kit.d.ts
+mod/mods/*/jsconfig.json
