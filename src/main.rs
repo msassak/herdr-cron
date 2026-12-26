@@ -59,8 +59,11 @@ enum Command {
     },
     /// Show recent runs, including their output tails.
     History {
-        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=1_000))]
+        #[arg(long, default_value_t = 20, conflicts_with = "per_job", value_parser = clap::value_parser!(u32).range(1..=1_000))]
         limit: u32,
+        /// Return up to N most recent runs per job.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=100))]
+        per_job: Option<u32>,
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -162,7 +165,11 @@ fn stamp(time: i64) -> String {
     DateTime::from_timestamp(time, 0).map_or_else(|| time.to_string(), |time| time.to_rfc3339())
 }
 
-fn load_history(dir: &Path, limit: u32) -> Result<Vec<ledger::Run>, CliError> {
+fn load_history(
+    dir: &Path,
+    limit: u32,
+    per_job: Option<u32>,
+) -> Result<Vec<ledger::Run>, CliError> {
     if !dir
         .join(ledger::DATABASE_NAME)
         .try_exists()
@@ -171,10 +178,11 @@ fn load_history(dir: &Path, limit: u32) -> Result<Vec<ledger::Run>, CliError> {
     {
         return Ok(Vec::new());
     }
-    ledger::Ledger::open_history(dir)
-        .with_kind(ErrorKind::State)?
-        .recent(limit)
-        .with_kind(ErrorKind::State)
+    let db = ledger::Ledger::open_history(dir).with_kind(ErrorKind::State)?;
+    match per_job {
+        Some(n) => db.recent_per_job(n).with_kind(ErrorKind::State),
+        None => db.recent(limit).with_kind(ErrorKind::State),
+    }
 }
 
 fn print_history(runs: Vec<ledger::Run>) {
@@ -366,9 +374,13 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 settings.timezone,
             )?;
         }
-        Command::History { limit, json } => {
+        Command::History {
+            limit,
+            per_job,
+            json,
+        } => {
             let dir = config::history_state_dir(cli.state_dir).with_kind(ErrorKind::Config)?;
-            let runs = load_history(&dir, limit)?;
+            let runs = load_history(&dir, limit, per_job)?;
             if json {
                 let report = output::HistoryReport::from_runs(runs);
                 println!(

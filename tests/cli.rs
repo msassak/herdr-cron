@@ -473,6 +473,29 @@ fn history_json_returns_empty_without_state_and_formats_runs() -> anyhow::Result
     assert!(runs[0]["scheduled"].as_str().unwrap().ends_with('Z'));
     assert!(runs[0]["started"].as_str().unwrap().ends_with('Z'));
     assert!(runs[0]["finished"].as_str().unwrap().ends_with('Z'));
+
+    // Add more runs across two jobs and verify --per-job caps each independently.
+    let db = rusqlite::Connection::open(state_dir.join("runs.sqlite3"))?;
+    db.execute_batch(
+        "INSERT INTO runs VALUES
+            ('job1', 1776000060, 'echo hi', 'succeeded', 't5', 1776000061, 1776000062, 0, NULL, 'hi2\n', NULL),
+            ('job1', 1776000120, 'echo hi', 'failed', 't6', 1776000121, 1776000122, 1, NULL, 'err\n', NULL),
+            ('job2', 1775999000, 'echo slow', 'succeeded', 't7', 1775999001, 1775999002, 0, NULL, 'slow\n', NULL);",
+    )?;
+    drop(db);
+
+    let result = cli(dir.path())
+        .args(["history", "--json", "--per-job", "2", "--state-dir"])
+        .arg(&state_dir)
+        .output()?;
+    assert!(result.status.success(), "{result:?}");
+    let value: serde_json::Value = serde_json::from_slice(&result.stdout)?;
+    let runs = value["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 3);
+    let job1_count = runs.iter().filter(|r| r["job"] == "job1").count();
+    let job2_count = runs.iter().filter(|r| r["job"] == "job2").count();
+    assert_eq!(job1_count, 2);
+    assert_eq!(job2_count, 1);
     Ok(())
 }
 

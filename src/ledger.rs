@@ -262,6 +262,21 @@ impl Ledger {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    pub fn recent_per_job(&self, per_job: u32) -> Result<Vec<Run>> {
+        let sql = format!(
+            "SELECT {COLUMNS} FROM (
+                SELECT {COLUMNS},
+                       ROW_NUMBER() OVER (PARTITION BY job_id ORDER BY scheduled DESC) AS rn
+                FROM runs
+             ) WHERE rn <= ?1
+             ORDER BY scheduled DESC, job_id"
+        );
+        let mut query = self.0.prepare(&sql)?;
+        Ok(query
+            .query_map([per_job], run)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn running(&self, key: &Key, terminal: &str) -> Result<()> {
         self.0.execute(
             "UPDATE runs SET state='running', terminal=?3, finished=NULL, detail=NULL
@@ -356,6 +371,48 @@ mod tests {
         assert_eq!(runs[1].exit_code, Some(7));
         assert_eq!(runs[1].output.as_deref(), Some("some output"));
         assert!(db.active()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn recent_per_job_caps_each_job_independently() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Ledger::open(dir.path())?;
+        for ts in [100, 200, 300, 400] {
+            assert!(db.claim(
+                &Key {
+                    job: "fast".into(),
+                    scheduled: ts,
+                },
+                "echo fast",
+                ts,
+                false,
+            )?);
+        }
+        for ts in [10, 20, 30] {
+            assert!(db.claim(
+                &Key {
+                    job: "slow".into(),
+                    scheduled: ts,
+                },
+                "echo slow",
+                ts,
+                false,
+            )?);
+        }
+        let runs = db.recent_per_job(2)?;
+        let fast: Vec<_> = runs
+            .iter()
+            .filter(|r| r.key.job == "fast")
+            .map(|r| r.key.scheduled)
+            .collect();
+        let slow: Vec<_> = runs
+            .iter()
+            .filter(|r| r.key.job == "slow")
+            .map(|r| r.key.scheduled)
+            .collect();
+        assert_eq!(fast, vec![400, 300]);
+        assert_eq!(slow, vec![30, 20]);
         Ok(())
     }
 

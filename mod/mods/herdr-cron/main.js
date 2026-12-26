@@ -14,6 +14,7 @@ import {
   window,
 } from "herdr";
 import {
+  configDirFor,
   fetchSnapshot,
   liveCronTerminals,
   snapshotSignature,
@@ -65,8 +66,10 @@ export default class HerdrCron extends View {
     this.snapSig = "";
     this.lastTerminalKey = "";
     this.lastMinuteBucket = Math.floor(Date.now() / 60000);
+    this.expandedJobs = new Set();
     this.expandedRuns = new Set();
-    this.copiedRun = null;
+    this.hoveredJob = null;
+    this.copiedKey = null;
     this.copiedTimer = null;
     this.loading = false;
     this.refreshQueued = false;
@@ -175,6 +178,15 @@ export default class HerdrCron extends View {
     }
   }
 
+  toggleJob(jobId, cx) {
+    if (this.expandedJobs.has(jobId)) {
+      this.expandedJobs.delete(jobId);
+    } else {
+      this.expandedJobs.add(jobId);
+    }
+    cx.notify();
+  }
+
   toggleRunOutput(key, cx) {
     if (this.expandedRuns.has(key)) {
       this.expandedRuns.delete(key);
@@ -184,12 +196,19 @@ export default class HerdrCron extends View {
     cx.notify();
   }
 
+  setHoveredJob(jobId, on, cx) {
+    const next = on ? jobId : this.hoveredJob === jobId ? null : this.hoveredJob;
+    if (next === this.hoveredJob) return;
+    this.hoveredJob = next;
+    cx.notify();
+  }
+
   markCopied(key, cx) {
-    this.copiedRun = key;
+    this.copiedKey = key;
     this.copiedTimer?.cancel?.();
     this.copiedTimer = cx.timer.after(1500, (cx) => {
-      if (this.copiedRun === key) {
-        this.copiedRun = null;
+      if (this.copiedKey === key) {
+        this.copiedKey = null;
         cx.notify();
       }
     });
@@ -217,15 +236,21 @@ export default class HerdrCron extends View {
     return renderExpanded({
       snap: this.snap,
       liveTerminals: live,
+      expandedJobs: this.expandedJobs,
       expandedRuns: this.expandedRuns,
-      copiedRun: this.copiedRun,
+      hoveredJob: this.hoveredJob,
+      copiedKey: this.copiedKey,
       monoFont,
       nowMs: Date.now(),
       t,
       onToggle,
       onPeek: (address) => run("terminal.peek", { terminal: address }),
+      onToggleJob: (jobId, cx) => this.toggleJob(jobId, cx),
+      onHoverJob: (jobId, on, cx) => this.setHoveredJob(jobId, on, cx),
       onToggleRun: (key, cx) => this.toggleRunOutput(key, cx),
-      onCopyRun: (key, cx) => this.markCopied(key, cx),
+      onCopy: (key, cx) => this.markCopied(key, cx),
+      onOpenConfig: () =>
+        run("terminal.open", { folder: configDirFor(this.snap), place: "right" }),
     });
   }
 }

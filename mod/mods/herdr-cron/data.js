@@ -89,7 +89,7 @@ export async function fetchSnapshot(binRef) {
   const [statusRes, checkRes, historyRes] = await Promise.all([
     execCron(["status", "--json"], binRef),
     execCron(["check", "--json", "--next", "1"], binRef),
-    execCron(["history", "--json", "--limit", "5"], binRef),
+    execCron(["history", "--json", "--per-job", "5"], binRef),
   ]);
 
   if (statusRes.notFound && checkRes.notFound && historyRes.notFound) {
@@ -115,10 +115,32 @@ export async function fetchSnapshot(binRef) {
   };
 }
 
+export function configDirFor(snap) {
+  const crontab = snap?.check?.crontab;
+  if (typeof crontab === "string" && crontab.includes("/")) {
+    const cleaned = crontab.replace(/\/+$/, "");
+    const idx = cleaned.lastIndexOf("/");
+    if (idx > 0) return cleaned.slice(0, idx);
+    if (idx === 0) return "/";
+  }
+  return `${home()}/.config/herdr-cron`;
+}
+
 export function liveCronTerminals(allTerminals) {
   return (allTerminals ?? []).filter(
     (t) => t?.state === "live" && t?.labels?.["herdr-cron"] === "true"
   );
+}
+
+export function liveTerminalsForJob(liveTerminals, jobId) {
+  const prefix = `${jobId}:`;
+  return (liveTerminals ?? []).filter((t) =>
+    String(t?.labels?.["herdr-cron-run"] ?? "").startsWith(prefix)
+  );
+}
+
+export function runsForJob(historyRuns, jobId) {
+  return (historyRuns ?? []).filter((r) => r.job === jobId);
 }
 
 export function terminalKey(liveTerminals) {
