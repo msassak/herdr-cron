@@ -14,6 +14,8 @@ pub enum ErrorKind {
     Config,
     Crontab,
     State,
+    NotFound,
+    Blocked,
     Error,
 }
 

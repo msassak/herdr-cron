@@ -2,7 +2,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 const OWNER_LABEL: &str = "herdr-cron-owner";
@@ -12,6 +12,56 @@ const JOB_LABEL: &str = "herdr-cron=true";
 const READ_HISTORY_LINES: &str = "1000";
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 const TRUNCATED_MARKER: &str = "[earlier terminal output omitted]";
+
+#[derive(Debug)]
+pub enum HcError {
+    NotFound(String),
+    Blocked(String),
+    Finished(String),
+    Other(anyhow::Error),
+}
+
+impl From<anyhow::Error> for HcError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Other(error)
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LaunchAgentSpec {
+    pub argv: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    pub name: Option<String>,
+    pub labels: Vec<(String, String)>,
+    pub keep: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LaunchAgentResult {
+    pub address: String,
+    pub first_message_sent: Option<bool>,
+    pub first_message_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WaitOutcome {
+    pub ended: bool,
+    pub reason: String,
+    pub status: Option<String>,
+    pub exit_code: Option<i32>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SendOutcome {
+    pub status: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LiveTerminalBrief {
+    pub address: String,
+    pub name: Option<String>,
+    pub status: Option<String>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Terminal {
@@ -128,6 +178,16 @@ impl Hc {
         Ok(read.tail(MAX_OUTPUT_BYTES))
     }
 
+    pub fn kill(&self, address: &str) -> Result<()> {
+        let output = self
+            .command()
+            .arg("kill")
+            .arg(address)
+            .output()
+            .with_context(|| format!("failed to kill terminal {address}"))?;
+        check_status(output, "hc kill")
+    }
+
     pub fn remove(&self, address: &str) -> Result<()> {
         let output = self
             .command()
@@ -136,6 +196,107 @@ impl Hc {
             .output()
             .with_context(|| format!("failed to remove terminal {address}"))?;
         check_status(output, "hc rm")
+    }
+
+    pub fn run_agent(&self, spec: &LaunchAgentSpec) -> Result<LaunchAgentResult> {
+        let mut cmd = self.command();
+        cmd.arg("run")
+            .arg("--bg")
+            .arg("--json")
+            .arg("--no-notify")
+            .arg("--outlive-parent")
+            .arg("--no-parent");
+        if spec.keep {
+            cmd.arg("--keep");
+        }
+        if let Some(name) = &spec.name {
+            cmd.arg("--name").arg(name);
+        }
+        if let Some(cwd) = &spec.cwd {
+            cmd.arg("--cwd").arg(cwd.as_os_str());
+        }
+        for (k, v) in &spec.labels {
+            cmd.arg("--label").arg(format!("{k}={v}"));
+        }
+        cmd.arg("--").args(&spec.argv);
+        let output = cmd.output().context("failed to run hc run")?;
+        let wire: AgentLaunchWire = decode_output(output, "hc run")?;
+        Ok(LaunchAgentResult {
+            address: wire.address,
+            first_message_sent: wire.first_message.as_ref().map(|m| m.sent),
+            first_message_reason: wire.first_message.and_then(|m| m.reason),
+        })
+    }
+
+    pub fn wait_terminal(&self, target: &str, timeout: Option<u64>) -> Result<WaitOutcome> {
+        let mut cmd = self.command();
+        cmd.arg("wait").arg("--json");
+        if let Some(secs) = timeout {
+            cmd.arg("--timeout").arg(secs.to_string());
+        }
+        cmd.arg(target);
+        let output = cmd
+            .output()
+            .with_context(|| format!("failed to wait on terminal {target}"))?;
+        let wire: WaitWire = decode_output(output, "hc wait")?;
+        Ok(WaitOutcome {
+            ended: wire.ended,
+            reason: wire.reason,
+            status: wire.status,
+            exit_code: wire.exit_code,
+        })
+    }
+
+    pub fn send_message(
+        &self,
+        target: &str,
+        text: &str,
+        wait: bool,
+        timeout: Option<u64>,
+    ) -> std::result::Result<SendOutcome, HcError> {
+        let mut cmd = self.command();
+        cmd.arg("send").arg("--json");
+        if wait {
+            cmd.arg("--wait");
+            if let Some(secs) = timeout {
+                cmd.arg("--timeout").arg(secs.to_string());
+            }
+        }
+        cmd.arg(target).arg(text);
+        let output = cmd
+            .output()
+            .with_context(|| format!("failed to send to terminal {target}"))?;
+        if !output.status.success() {
+            return Err(classify_hc_error(&output, "hc send"));
+        }
+        let wire: SendWire =
+            serde_json::from_slice(&output.stdout).context("invalid JSON from hc send")?;
+        Ok(SendOutcome {
+            status: wire.status,
+        })
+    }
+
+    pub fn list_live_by_labels(
+        &self,
+        labels: &[(String, String)],
+    ) -> Result<Vec<LiveTerminalBrief>> {
+        let mut cmd = self.command();
+        cmd.arg("ls").arg("--json");
+        for (k, v) in labels {
+            cmd.arg("--label").arg(format!("{k}={v}"));
+        }
+        let output = cmd.output().context("failed to run hc ls")?;
+        let listing: LiveListResponse = decode_output(output, "hc ls")?;
+        Ok(listing
+            .terminals
+            .into_iter()
+            .filter(|t| local_address(&t.address) && t.state.as_deref() != Some("finished"))
+            .map(|t| LiveTerminalBrief {
+                address: t.address,
+                name: t.name,
+                status: t.status,
+            })
+            .collect())
     }
 
     pub fn events(&self, owner: &str) -> Result<Child> {
@@ -180,6 +341,85 @@ struct TerminalBrief {
 #[derive(Deserialize)]
 struct LaunchResponse {
     address: String,
+}
+
+#[derive(Deserialize)]
+struct AgentLaunchWire {
+    address: String,
+    #[serde(default)]
+    first_message: Option<FirstMessageWire>,
+}
+
+#[derive(Deserialize)]
+struct FirstMessageWire {
+    sent: bool,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct WaitWire {
+    ended: bool,
+    reason: String,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    exit_code: Option<i32>,
+}
+
+#[derive(Deserialize)]
+struct SendWire {
+    #[serde(default)]
+    status: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LiveListResponse {
+    #[serde(default)]
+    terminals: Vec<LiveTerminalWire>,
+}
+
+#[derive(Deserialize)]
+struct LiveTerminalWire {
+    address: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct HcErrorWire {
+    error: HcErrorBodyWire,
+}
+
+#[derive(Deserialize)]
+struct HcErrorBodyWire {
+    #[serde(default)]
+    kind: Option<String>,
+    message: String,
+}
+
+fn classify_hc_error(output: &std::process::Output, command: &str) -> HcError {
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    let (kind, message) = serde_json::from_str::<HcErrorWire>(&stderr)
+        .map(|w| (w.error.kind, w.error.message))
+        .unwrap_or_else(|_| {
+            let msg = if stderr.is_empty() {
+                format!("{command} exited with {}", output.status)
+            } else {
+                stderr
+            };
+            (None, msg)
+        });
+    match (output.status.code(), kind.as_deref()) {
+        (Some(3), _) | (_, Some("not_found")) => HcError::NotFound(message),
+        (Some(9), _) | (_, Some("blocked")) => HcError::Blocked(message),
+        (Some(11), _) | (_, Some("finished")) => HcError::Finished(message),
+        _ => HcError::Other(anyhow!("{command} failed: {message}")),
+    }
 }
 
 #[derive(Deserialize)]

@@ -665,3 +665,92 @@ fn events_json_fails_on_missing_config() -> anyhow::Result<()> {
     assert_eq!(err["error"]["kind"], "config");
     Ok(())
 }
+
+#[test]
+fn wake_json_and_plain_use_configured_space_and_fake_hc() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = tempfile::tempdir()?;
+    let config = home.path().join(".config/herdr-cron");
+    fs::create_dir_all(&config)?;
+    fs::write(
+        config.join("config.toml"),
+        "timezone = \"UTC\"\nwake_mode = \"open\"\n\n[spaces]\nwork = \"sp123abc\"\n",
+    )?;
+    let hc = home.path().join("fake-hc");
+    fs::write(
+        &hc,
+        "#!/bin/sh\necho '{\"address\":\"t42\",\"first_message\":{\"sent\":true}}'\n",
+    )?;
+    fs::set_permissions(&hc, fs::Permissions::from_mode(0o700))?;
+
+    let json_res = cli(home.path())
+        .env("HERDR_CRON_HC", &hc)
+        .args([
+            "wake",
+            "--json",
+            "--template",
+            "reviewer",
+            "--space",
+            "work",
+            "Review commits",
+        ])
+        .output()?;
+    assert!(json_res.status.success(), "{json_res:?}");
+    assert!(json_res.stderr.is_empty(), "{json_res:?}");
+    let value: serde_json::Value = serde_json::from_slice(&json_res.stdout)?;
+    assert_eq!(value["terminal"], "t42");
+    assert_eq!(value["space"], "sp123abc");
+    assert_eq!(value["mode"], "open");
+    assert_eq!(value["cleaned_up"], false);
+
+    let plain_res = cli(home.path())
+        .env("HERDR_CRON_HC", &hc)
+        .args([
+            "wake",
+            "--template",
+            "reviewer",
+            "--space",
+            "work",
+            "Review commits",
+        ])
+        .output()?;
+    assert!(plain_res.status.success(), "{plain_res:?}");
+    let text = String::from_utf8(plain_res.stdout)?;
+    assert!(text.contains("terminal: t42"), "{text}");
+    assert!(text.contains("space: sp123abc"), "{text}");
+    assert!(text.contains("mode: open"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn send_json_reports_blocked_error_kind() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = tempfile::tempdir()?;
+    let config = home.path().join(".config/herdr-cron");
+    fs::create_dir_all(&config)?;
+    fs::write(config.join("config.toml"), "timezone = \"UTC\"\n")?;
+    let hc = home.path().join("fake-hc");
+    fs::write(
+        &hc,
+        "#!/bin/sh\necho '{\"error\":{\"kind\":\"blocked\",\"message\":\"waiting for approval\"}}' >&2\nexit 9\n",
+    )?;
+    fs::set_permissions(&hc, fs::Permissions::from_mode(0o700))?;
+
+    let result = cli(home.path())
+        .env("HERDR_CRON_HC", &hc)
+        .args(["send", "--json", "--agent", "triage", "Check CI"])
+        .output()?;
+    assert!(!result.status.success(), "{result:?}");
+    assert!(result.stdout.is_empty(), "{result:?}");
+    let err: serde_json::Value = serde_json::from_slice(&result.stderr)?;
+    assert_eq!(err["error"]["kind"], "blocked");
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("refusing to force-send")),
+        "{err}"
+    );
+    Ok(())
+}

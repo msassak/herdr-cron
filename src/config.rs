@@ -6,7 +6,7 @@
 
 use anyhow::{Context, Result, anyhow, ensure};
 use chrono_tz::Tz;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     env,
@@ -55,6 +55,24 @@ pub struct Overrides {
     pub timezone: Option<Tz>,
 }
 
+/// Default lifecycle for `herdr-cron wake`: leave the agent open, or wait and clean up.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeMode {
+    #[default]
+    Open,
+    Wait,
+}
+
+impl WakeMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Wait => "wait",
+        }
+    }
+}
+
 /// Effective settings. All paths are absolute; none are checked for existence.
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -66,6 +84,10 @@ pub struct Settings {
     pub timezone: Tz,
     /// Effective `HC_SESSION` and `HC_SOCKET`, when set.
     pub core_env: BTreeMap<String, OsString>,
+    /// Default lifecycle for `herdr-cron wake`.
+    pub wake_mode: WakeMode,
+    /// Friendly space names mapped to Herdr space IDs (`sp...`).
+    pub spaces: BTreeMap<String, String>,
     timezone_source: Source,
     hc: Program,
     search_path: Option<OsString>,
@@ -151,6 +173,8 @@ struct FileSettings {
     hc: Option<Program>,
     hc_session: Option<String>,
     hc_socket: Option<PathBuf>,
+    wake_mode: Option<WakeMode>,
+    spaces: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -163,6 +187,8 @@ struct RawFile {
     hc: Option<toml::Spanned<PathBuf>>,
     hc_session: Option<toml::Spanned<String>>,
     hc_socket: Option<toml::Spanned<PathBuf>>,
+    wake_mode: Option<toml::Spanned<String>>,
+    spaces: Option<BTreeMap<String, toml::Spanned<String>>>,
 }
 
 impl Settings {
@@ -370,6 +396,8 @@ fn resolve(overrides: Overrides, environment: &Environment) -> Result<Settings> 
         cwd,
         timezone,
         core_env,
+        wake_mode: file.wake_mode.unwrap_or_default(),
+        spaces: file.spaces,
         timezone_source,
         hc,
         search_path: environment.var("PATH").map(OsStr::to_owned),
@@ -462,6 +490,39 @@ fn parse_file(contents: &str, path: &Path) -> Result<FileSettings> {
         }
         other => path_value("hc", other)?.map(Program::Path),
     };
+    let wake_mode = raw
+        .wake_mode
+        .map(|spanned| {
+            let span = spanned.span();
+            match spanned.into_inner().trim() {
+                "open" => Ok(WakeMode::Open),
+                "wait" => Ok(WakeMode::Wait),
+                _ => Err(located(
+                    span,
+                    "wake_mode must be \"open\" or \"wait\"".to_owned(),
+                )),
+            }
+        })
+        .transpose()?;
+    let mut spaces = BTreeMap::new();
+    if let Some(raw_spaces) = raw.spaces {
+        for (name, spanned) in raw_spaces {
+            let span = spanned.span();
+            let key = name.trim();
+            if key.is_empty() {
+                return Err(located(span, "space name must not be empty".to_owned()));
+            }
+            let id = spanned.into_inner();
+            let id = id.trim();
+            if !crate::space::is_space_id(id) {
+                return Err(located(
+                    span,
+                    format!("spaces.{key} must be a Herdr space ID starting with `sp`"),
+                ));
+            }
+            spaces.insert(key.to_owned(), id.to_owned());
+        }
+    }
     Ok(FileSettings {
         crontab: path_value("crontab", raw.crontab)?,
         cwd: path_value("cwd", raw.cwd)?,
@@ -470,6 +531,8 @@ fn parse_file(contents: &str, path: &Path) -> Result<FileSettings> {
         hc,
         hc_session,
         hc_socket: path_value("hc_socket", raw.hc_socket)?,
+        wake_mode,
+        spaces,
     })
 }
 
@@ -930,5 +993,33 @@ hc_socket = "core.sock"
             message.contains("parse ") && message.contains("crontab"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn wake_mode_and_spaces_parse_and_validate() {
+        let home = tempfile::tempdir().unwrap();
+        let env = environment(home.path(), &[]);
+        let defaults = resolve(Overrides::default(), &env).unwrap();
+        assert_eq!(defaults.wake_mode, WakeMode::Open);
+        assert!(defaults.spaces.is_empty());
+
+        write_config(
+            home.path(),
+            "wake_mode = \"wait\"\n\n[spaces]\nherdr-cron = \"sp2a3e\"\n",
+        );
+        let loaded = resolve(Overrides::default(), &env).unwrap();
+        assert_eq!(loaded.wake_mode, WakeMode::Wait);
+        assert_eq!(
+            loaded.spaces.get("herdr-cron").map(String::as_str),
+            Some("sp2a3e")
+        );
+
+        write_config(home.path(), "wake_mode = \"bad\"\n");
+        let err = format!("{:#}", resolve(Overrides::default(), &env).unwrap_err());
+        assert!(err.contains("wake_mode"), "{err}");
+
+        write_config(home.path(), "[spaces]\nwork = \"not-an-id\"\n");
+        let err = format!("{:#}", resolve(Overrides::default(), &env).unwrap_err());
+        assert!(err.contains("spaces.work"), "{err}");
     }
 }

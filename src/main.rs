@@ -1,3 +1,4 @@
+mod agent;
 mod config;
 #[cfg(target_os = "macos")]
 mod daemon;
@@ -9,6 +10,7 @@ mod ledger;
 mod logging;
 mod output;
 mod schedule;
+mod space;
 mod supervisor;
 
 use anyhow::{Context, Result, anyhow, ensure};
@@ -86,6 +88,70 @@ enum Command {
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..=600))]
         timeout: Option<u64>,
     },
+    /// Launch a coding agent in Herdr Core for a scheduled task.
+    Wake {
+        /// hc template name to launch (conflicts with --command).
+        #[arg(long, conflicts_with = "command")]
+        template: Option<String>,
+        /// Program and arguments to launch instead of a template.
+        #[arg(long, num_args = 1.., conflicts_with = "template")]
+        command: Vec<String>,
+        /// Herdr space ID (`sp...`) or name (resolved via [spaces] or `herdr-app ls`).
+        #[arg(long)]
+        space: Option<String>,
+        /// Working directory for the agent (defaults to configured cwd).
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// Terminal name in Herdr Core.
+        #[arg(long)]
+        name: Option<String>,
+        /// Wait for the turn to complete and clean up on done/idle (overrides wake_mode).
+        #[arg(long, conflicts_with = "detach")]
+        wait: bool,
+        /// Leave the agent terminal open after launch (overrides wake_mode).
+        #[arg(long, conflicts_with = "wait")]
+        detach: bool,
+        /// Pass --keep to hc run so the terminal recovers on unexpected loss.
+        #[arg(long)]
+        keep: bool,
+        /// Wait timeout in seconds (used with --wait or wake_mode = "wait").
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=3_600))]
+        timeout: Option<u64>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+        /// Initial prompt / task passed to the template or program.
+        task: Option<String>,
+    },
+    /// Send a message to an existing long-lived agent in Herdr Core.
+    Send {
+        /// Target agent terminal name or address.
+        #[arg(long)]
+        agent: Option<String>,
+        /// Match live terminals carrying this `key=value` label (repeatable).
+        #[arg(long = "label", value_parser = parse_label_arg)]
+        labels: Vec<(String, String)>,
+        /// Herdr space ID (`sp...`) or name to scope target lookup (and --ensure).
+        #[arg(long)]
+        space: Option<String>,
+        /// Wait for the turn triggered by this message to complete.
+        #[arg(long)]
+        wait: bool,
+        /// Wait timeout in seconds (used with --wait).
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=3_600))]
+        timeout: Option<u64>,
+        /// If the target terminal is not found, launch this hc template with --keep.
+        #[arg(long = "ensure")]
+        ensure_template: Option<String>,
+        /// Working directory when --ensure spawns a new agent.
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+        /// Message text to send.
+        text: String,
+    },
     /// Check the schedule, login setup, and current service state without changing them.
     #[cfg(target_os = "macos")]
     Doctor,
@@ -110,6 +176,17 @@ enum DaemonAction {
     Uninstall,
 }
 
+fn parse_label_arg(raw: &str) -> std::result::Result<(String, String), String> {
+    let Some((k, v)) = raw.split_once('=') else {
+        return Err("expected KEY=VALUE".to_owned());
+    };
+    let k = k.trim();
+    if k.is_empty() {
+        return Err("label key must not be empty".to_owned());
+    }
+    Ok((k.to_owned(), v.to_owned()))
+}
+
 impl Command {
     fn is_json(&self) -> bool {
         matches!(
@@ -118,6 +195,8 @@ impl Command {
                 | Self::History { json: true, .. }
                 | Self::Status { json: true }
                 | Self::Events { json: true, .. }
+                | Self::Wake { json: true, .. }
+                | Self::Send { json: true, .. }
         )
     }
 }
@@ -426,6 +505,134 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 options,
                 json,
             )?;
+        }
+        Command::Wake {
+            template,
+            command,
+            space: space_arg,
+            cwd,
+            name,
+            wait,
+            detach,
+            keep,
+            timeout,
+            json,
+            task,
+        } => {
+            let settings = config::Settings::load(config::Overrides {
+                cwd: cwd.clone(),
+                state_dir: cli.state_dir,
+                timezone: cli.timezone,
+                ..Default::default()
+            })
+            .with_kind(ErrorKind::Config)?;
+            let resolved_space = space_arg
+                .as_deref()
+                .map(|raw| {
+                    let live = if space::is_space_id(raw) || settings.spaces.contains_key(raw) {
+                        None
+                    } else {
+                        space::probe_herdr_app()
+                    };
+                    space::resolve(raw, &settings.spaces, live.as_deref())
+                })
+                .transpose()
+                .with_kind(ErrorKind::Config)?;
+            let mode = if wait {
+                config::WakeMode::Wait
+            } else if detach {
+                config::WakeMode::Open
+            } else {
+                settings.wake_mode
+            };
+            let core = hc::Hc::new(
+                settings
+                    .hc_executable()
+                    .with_kind(ErrorKind::Config)?
+                    .into_os_string(),
+            )
+            .with_env(settings.core_env);
+            let report = agent::wake(
+                &core,
+                &agent::WakeRequest {
+                    template,
+                    command,
+                    task,
+                    space: resolved_space,
+                    cwd: Some(settings.cwd),
+                    name,
+                    mode,
+                    timeout,
+                    keep,
+                },
+            )?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&report).context("serialize wake report")?
+                );
+            } else {
+                print!("{}", report.render_human());
+            }
+        }
+        Command::Send {
+            agent: target_agent,
+            labels,
+            space: space_arg,
+            wait,
+            timeout,
+            ensure_template,
+            cwd,
+            json,
+            text,
+        } => {
+            let settings = config::Settings::load(config::Overrides {
+                cwd: cwd.clone(),
+                state_dir: cli.state_dir,
+                timezone: cli.timezone,
+                ..Default::default()
+            })
+            .with_kind(ErrorKind::Config)?;
+            let resolved_space = space_arg
+                .as_deref()
+                .map(|raw| {
+                    let live = if space::is_space_id(raw) || settings.spaces.contains_key(raw) {
+                        None
+                    } else {
+                        space::probe_herdr_app()
+                    };
+                    space::resolve(raw, &settings.spaces, live.as_deref())
+                })
+                .transpose()
+                .with_kind(ErrorKind::Config)?;
+            let core = hc::Hc::new(
+                settings
+                    .hc_executable()
+                    .with_kind(ErrorKind::Config)?
+                    .into_os_string(),
+            )
+            .with_env(settings.core_env);
+            let report = agent::send(
+                &core,
+                &agent::SendRequest {
+                    agent: target_agent,
+                    labels,
+                    space: resolved_space,
+                    text,
+                    wait,
+                    timeout,
+                    ensure_template,
+                    cwd: Some(settings.cwd),
+                },
+            )?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&report).context("serialize send report")?
+                );
+            } else {
+                print!("{}", report.render_human());
+            }
         }
         #[cfg(target_os = "macos")]
         Command::Doctor => {

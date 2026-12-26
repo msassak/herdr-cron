@@ -6,6 +6,7 @@
 use crate::config::Settings;
 use crate::daemon::{self, AgentSpec, Inspection, Runtime, Startup};
 use crate::schedule::Job;
+use crate::space::{self, LiveSpace};
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
@@ -180,6 +181,7 @@ struct Inputs {
     cwd: PathBuf,
     timezone: Tz,
     core_env: BTreeMap<String, OsString>,
+    spaces: BTreeMap<String, String>,
     jobs: Result<Vec<Job>>,
     hc: Result<PathBuf>,
     /// `None` when `hc` could not be resolved.
@@ -200,6 +202,7 @@ fn gather(settings: &Settings, program: &Path) -> Inputs {
         cwd: settings.cwd.clone(),
         timezone: settings.timezone,
         core_env: settings.core_env.clone(),
+        spaces: settings.spaces.clone(),
         jobs: settings.jobs(),
         hc,
         service_env,
@@ -833,13 +836,58 @@ fn next_run(inputs: &Inputs, now: DateTime<Utc>) -> Option<Finding> {
     ))
 }
 
+fn spaces_findings(spaces: &BTreeMap<String, String>, live: Option<&[LiveSpace]>) -> Vec<Finding> {
+    if spaces.is_empty() {
+        return Vec::new();
+    }
+    let Some(live) = live else {
+        return vec![warning(
+            Section::Config,
+            format!(
+                "[spaces] has {} mapping(s) that could not be verified because Herdr.app is not running",
+                spaces.len()
+            ),
+            "open Herdr.app and rerun `herdr-cron doctor` to verify [spaces]",
+        )];
+    };
+    spaces
+        .iter()
+        .map(|(name, id)| {
+            if live.iter().any(|s| s.id == *id) {
+                ok(Section::Config, format!("space `{name}` -> {id}"))
+            } else {
+                warning(
+                    Section::Config,
+                    format!("space `{name}` ({id}) was not found in Herdr"),
+                    "run `herdr-app ls` and update [spaces] in config.toml",
+                )
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
 fn diagnose(
     inputs: &Inputs,
     now: DateTime<Utc>,
     inspect: impl Fn(&AgentSpec) -> Inspection,
     probe: impl Fn(&BTreeMap<String, OsString>) -> CoreProbe,
 ) -> Vec<Finding> {
+    diagnose_with_spaces(inputs, now, inspect, probe, || None)
+}
+
+fn diagnose_with_spaces(
+    inputs: &Inputs,
+    now: DateTime<Utc>,
+    inspect: impl Fn(&AgentSpec) -> Inspection,
+    probe: impl Fn(&BTreeMap<String, OsString>) -> CoreProbe,
+    probe_spaces: impl FnOnce() -> Option<Vec<LiveSpace>>,
+) -> Vec<Finding> {
     let mut findings = config_findings(inputs, now);
+    if !inputs.spaces.is_empty() {
+        let live = probe_spaces();
+        findings.extend(spaces_findings(&inputs.spaces, live.as_deref()));
+    }
     let Some(spec) = spec(inputs) else {
         findings.push(error(
             Section::NextLogin,
@@ -897,11 +945,12 @@ pub fn preflight(settings: &Settings, program: &Path) -> Result<AgentSpec> {
 }
 
 pub fn run(settings: &Settings, program: &Path) -> Result<()> {
-    let findings = diagnose(
+    let findings = diagnose_with_spaces(
         &gather(settings, program),
         Utc::now(),
         daemon::inspect,
         probe_core,
+        space::probe_herdr_app,
     );
     print!("{}", render(&findings, terminal_color(io::stdout())));
     match count(&findings, Level::Error) {
@@ -947,6 +996,7 @@ mod tests {
             cwd: home.clone(),
             timezone: chrono_tz::America::New_York,
             core_env: BTreeMap::new(),
+            spaces: BTreeMap::new(),
             jobs: schedule::parse(&text),
             hc: Ok(exe(&home, "hc")),
             service_env: Some(env(&home)),
@@ -955,6 +1005,42 @@ mod tests {
             log: home.join("Library/Logs/herdr-cron/supervisor.log"),
             home,
         }
+    }
+
+    #[test]
+    fn spaces_findings_warns_when_stale_or_herdr_app_not_running() {
+        let configured = BTreeMap::from([
+            ("good".into(), "sp111".into()),
+            ("stale".into(), "sp999".into()),
+        ]);
+
+        // Herdr.app not running: single warning about unverified mappings.
+        let offline = spaces_findings(&configured, None);
+        assert_eq!(offline.len(), 1);
+        assert_eq!(offline[0].level, Level::Warning);
+        assert!(offline[0].message.contains("Herdr.app is not running"));
+
+        // Herdr.app running: good is Ok, stale is Warning.
+        let live = vec![LiveSpace {
+            id: "sp111".into(),
+            name: "good".into(),
+            machine: None,
+        }];
+        let checked = spaces_findings(&configured, Some(&live));
+        assert_eq!(checked.len(), 2);
+        assert!(
+            checked
+                .iter()
+                .any(|f| f.level == Level::Ok && f.message.contains("good"))
+        );
+        assert!(
+            checked
+                .iter()
+                .any(|f| f.level == Level::Warning && f.message.contains("stale"))
+        );
+
+        // Empty [spaces]: no findings even when Herdr.app is closed.
+        assert!(spaces_findings(&BTreeMap::new(), None).is_empty());
     }
 
     fn now() -> DateTime<Utc> {

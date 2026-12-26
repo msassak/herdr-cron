@@ -1,0 +1,538 @@
+//! Pure `wake` and `send` agent workflows over an injected `AgentCore`.
+
+use crate::{
+    config::WakeMode,
+    hc::{
+        Hc, HcError, LaunchAgentResult, LaunchAgentSpec, LiveTerminalBrief, SendOutcome,
+        WaitOutcome,
+    },
+    output::{CliError, ErrorKind},
+};
+use anyhow::{Result, anyhow};
+use serde::Serialize;
+use std::{fmt::Write as _, path::PathBuf};
+
+pub const HERDR_SPACE_LABEL: &str = "herdr.space";
+
+pub trait AgentCore {
+    fn run_agent(&self, spec: &LaunchAgentSpec) -> Result<LaunchAgentResult>;
+    fn wait_terminal(&self, target: &str, timeout: Option<u64>) -> Result<WaitOutcome>;
+    fn send_message(
+        &self,
+        target: &str,
+        text: &str,
+        wait: bool,
+        timeout: Option<u64>,
+    ) -> std::result::Result<SendOutcome, HcError>;
+    fn read(&self, address: &str) -> Result<String>;
+    fn kill(&self, address: &str) -> Result<()>;
+    fn remove(&self, address: &str) -> Result<()>;
+    fn list_live_by_labels(&self, labels: &[(String, String)]) -> Result<Vec<LiveTerminalBrief>>;
+}
+
+impl AgentCore for Hc {
+    fn run_agent(&self, spec: &LaunchAgentSpec) -> Result<LaunchAgentResult> {
+        Hc::run_agent(self, spec)
+    }
+    fn wait_terminal(&self, target: &str, timeout: Option<u64>) -> Result<WaitOutcome> {
+        Hc::wait_terminal(self, target, timeout)
+    }
+    fn send_message(
+        &self,
+        target: &str,
+        text: &str,
+        wait: bool,
+        timeout: Option<u64>,
+    ) -> std::result::Result<SendOutcome, HcError> {
+        Hc::send_message(self, target, text, wait, timeout)
+    }
+    fn read(&self, address: &str) -> Result<String> {
+        Hc::read(self, address)
+    }
+    fn kill(&self, address: &str) -> Result<()> {
+        Hc::kill(self, address)
+    }
+    fn remove(&self, address: &str) -> Result<()> {
+        Hc::remove(self, address)
+    }
+    fn list_live_by_labels(&self, labels: &[(String, String)]) -> Result<Vec<LiveTerminalBrief>> {
+        Hc::list_live_by_labels(self, labels)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct WakeRequest {
+    pub template: Option<String>,
+    pub command: Vec<String>,
+    pub task: Option<String>,
+    pub space: Option<String>,
+    pub cwd: Option<PathBuf>,
+    pub name: Option<String>,
+    pub mode: WakeMode,
+    pub timeout: Option<u64>,
+    pub keep: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct WakeReport {
+    pub terminal: String,
+    pub space: Option<String>,
+    pub mode: WakeMode,
+    pub status: Option<String>,
+    pub cleaned_up: bool,
+    pub output: Option<String>,
+}
+
+impl WakeReport {
+    pub fn render_human(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(out, "terminal: {}", self.terminal);
+        if let Some(space) = &self.space {
+            let _ = writeln!(out, "space: {space}");
+        }
+        let _ = writeln!(out, "mode: {}", self.mode.as_str());
+        if let Some(status) = &self.status {
+            let _ = writeln!(out, "status: {status}");
+        }
+        let _ = writeln!(out, "cleaned_up: {}", self.cleaned_up);
+        if let Some(output) = self.output.as_deref().filter(|s| !s.is_empty()) {
+            let _ = writeln!(out, "output:");
+            for line in output.lines() {
+                let _ = writeln!(out, "  {line}");
+            }
+        }
+        out
+    }
+}
+
+pub fn wake(core: &impl AgentCore, req: &WakeRequest) -> std::result::Result<WakeReport, CliError> {
+    let mut argv = match (&req.template, req.command.is_empty()) {
+        (Some(template), true) => vec![template.clone()],
+        (None, false) => req.command.clone(),
+        (Some(_), false) => {
+            return Err(CliError::new(
+                ErrorKind::Config,
+                anyhow!("pass either --template or --command, not both"),
+            ));
+        }
+        (None, true) => {
+            return Err(CliError::new(
+                ErrorKind::Config,
+                anyhow!("pass --template <name> or --command <program>"),
+            ));
+        }
+    };
+    if let Some(task) = &req.task {
+        argv.push(task.clone());
+    }
+
+    let mut labels = Vec::new();
+    if let Some(space) = &req.space {
+        labels.push((HERDR_SPACE_LABEL.to_owned(), space.clone()));
+    }
+
+    let spec = LaunchAgentSpec {
+        argv,
+        cwd: req.cwd.clone(),
+        name: req.name.clone(),
+        labels,
+        keep: req.keep,
+    };
+    let launched = core.run_agent(&spec)?;
+    if launched.first_message_sent == Some(false) {
+        let reason = launched
+            .first_message_reason
+            .unwrap_or_else(|| "unknown reason".to_owned());
+        return Err(CliError::new(
+            ErrorKind::Error,
+            anyhow!(
+                "first message was not delivered to {} ({reason}); terminal left running for inspection",
+                launched.address
+            ),
+        ));
+    }
+
+    if req.mode == WakeMode::Open {
+        return Ok(WakeReport {
+            terminal: launched.address,
+            space: req.space.clone(),
+            mode: WakeMode::Open,
+            status: None,
+            cleaned_up: false,
+            output: None,
+        });
+    }
+
+    let waited = core.wait_terminal(&launched.address, req.timeout)?;
+    let output = core.read(&launched.address)?;
+    let needs_attention =
+        !waited.ended || matches!(waited.status.as_deref(), Some("blocked" | "error"));
+    let cleaned_up = if needs_attention {
+        false
+    } else {
+        if waited.reason != "exit" {
+            core.kill(&launched.address)?;
+        }
+        core.remove(&launched.address)?;
+        true
+    };
+
+    Ok(WakeReport {
+        terminal: launched.address,
+        space: req.space.clone(),
+        mode: WakeMode::Wait,
+        status: waited.status.or(Some(waited.reason)),
+        cleaned_up,
+        output: Some(output),
+    })
+}
+
+#[derive(Clone, Debug)]
+pub struct SendRequest {
+    pub agent: Option<String>,
+    pub labels: Vec<(String, String)>,
+    pub space: Option<String>,
+    pub text: String,
+    pub wait: bool,
+    pub timeout: Option<u64>,
+    pub ensure_template: Option<String>,
+    pub cwd: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct SendReport {
+    pub terminal: String,
+    pub space: Option<String>,
+    pub spawned: bool,
+    pub status: Option<String>,
+    pub output: Option<String>,
+}
+
+impl SendReport {
+    pub fn render_human(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(out, "terminal: {}", self.terminal);
+        if let Some(space) = &self.space {
+            let _ = writeln!(out, "space: {space}");
+        }
+        let _ = writeln!(out, "spawned: {}", self.spawned);
+        if let Some(status) = &self.status {
+            let _ = writeln!(out, "status: {status}");
+        }
+        if let Some(output) = self.output.as_deref().filter(|s| !s.is_empty()) {
+            let _ = writeln!(out, "output:");
+            for line in output.lines() {
+                let _ = writeln!(out, "  {line}");
+            }
+        }
+        out
+    }
+}
+
+fn resolve_target(
+    core: &impl AgentCore,
+    req: &SendRequest,
+) -> std::result::Result<Option<String>, CliError> {
+    if req.agent.is_none() && req.labels.is_empty() && req.space.is_none() {
+        return Err(CliError::new(
+            ErrorKind::Config,
+            anyhow!("specify --agent, --label, or --space to target a terminal"),
+        ));
+    }
+    if req.labels.is_empty() && req.space.is_none() {
+        return Ok(req.agent.clone());
+    }
+
+    let mut query_labels = req.labels.clone();
+    if let Some(space) = &req.space {
+        query_labels.push((HERDR_SPACE_LABEL.to_owned(), space.clone()));
+    }
+    let mut matches = core.list_live_by_labels(&query_labels)?;
+    if let Some(name) = &req.agent {
+        matches.retain(|t| t.name.as_deref() == Some(name.as_str()) || t.address == *name);
+    }
+    match matches.as_slice() {
+        [] => Ok(None),
+        [only] => Ok(Some(only.address.clone())),
+        many => {
+            let addrs: Vec<&str> = many.iter().map(|t| t.address.as_str()).collect();
+            Err(CliError::new(
+                ErrorKind::Config,
+                anyhow!(
+                    "multiple live terminals match ({}); specify --agent <name> or a narrower --label",
+                    addrs.join(", ")
+                ),
+            ))
+        }
+    }
+}
+
+fn ensure_spawn(
+    core: &impl AgentCore,
+    req: &SendRequest,
+    template: &str,
+) -> std::result::Result<SendReport, CliError> {
+    let mut labels = req.labels.clone();
+    if let Some(space) = &req.space {
+        labels.push((HERDR_SPACE_LABEL.to_owned(), space.clone()));
+    }
+    let spec = LaunchAgentSpec {
+        argv: vec![template.to_owned(), req.text.clone()],
+        cwd: req.cwd.clone(),
+        name: req.agent.clone(),
+        labels,
+        keep: true,
+    };
+    let launched = core.run_agent(&spec)?;
+    if launched.first_message_sent == Some(false) {
+        let reason = launched
+            .first_message_reason
+            .unwrap_or_else(|| "unknown reason".to_owned());
+        return Err(CliError::new(
+            ErrorKind::Error,
+            anyhow!(
+                "first message was not delivered to {} ({reason}); terminal left running",
+                launched.address
+            ),
+        ));
+    }
+    let (status, output) = if req.wait {
+        let waited = core.wait_terminal(&launched.address, req.timeout)?;
+        let out = core.read(&launched.address)?;
+        (waited.status.or(Some(waited.reason)), Some(out))
+    } else {
+        (None, None)
+    };
+    Ok(SendReport {
+        terminal: launched.address,
+        space: req.space.clone(),
+        spawned: true,
+        status,
+        output,
+    })
+}
+
+pub fn send(core: &impl AgentCore, req: &SendRequest) -> std::result::Result<SendReport, CliError> {
+    let Some(target) = resolve_target(core, req)? else {
+        if let Some(template) = &req.ensure_template {
+            return ensure_spawn(core, req, template);
+        }
+        return Err(CliError::new(
+            ErrorKind::NotFound,
+            anyhow!("no live terminal matches target"),
+        ));
+    };
+
+    match core.send_message(&target, &req.text, req.wait, req.timeout) {
+        Ok(outcome) => {
+            let output = if req.wait {
+                Some(core.read(&target)?)
+            } else {
+                None
+            };
+            Ok(SendReport {
+                terminal: target,
+                space: req.space.clone(),
+                spawned: false,
+                status: outcome.status,
+                output,
+            })
+        }
+        Err(HcError::Blocked(msg)) => Err(CliError::new(
+            ErrorKind::Blocked,
+            anyhow!(
+                "terminal {target} is blocked waiting for human input ({msg}); refusing to force-send"
+            ),
+        )),
+        Err(HcError::NotFound(msg)) => {
+            if let Some(template) = &req.ensure_template {
+                ensure_spawn(core, req, template)
+            } else {
+                Err(CliError::new(
+                    ErrorKind::NotFound,
+                    anyhow!("terminal {target} not found ({msg})"),
+                ))
+            }
+        }
+        Err(HcError::Finished(msg)) => Err(CliError::new(
+            ErrorKind::Error,
+            anyhow!("terminal {target} is already finished ({msg})"),
+        )),
+        Err(HcError::Other(err)) => Err(CliError::new(ErrorKind::Error, err)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct FakeCore {
+        launched: RefCell<Vec<LaunchAgentSpec>>,
+        killed: RefCell<Vec<String>>,
+        removed: RefCell<Vec<String>>,
+        launch_result: RefCell<Option<LaunchAgentResult>>,
+        wait_result: RefCell<Option<WaitOutcome>>,
+        send_result: RefCell<Option<std::result::Result<SendOutcome, HcError>>>,
+        read_output: RefCell<String>,
+        live_list: RefCell<Vec<LiveTerminalBrief>>,
+    }
+
+    impl AgentCore for FakeCore {
+        fn run_agent(&self, spec: &LaunchAgentSpec) -> Result<LaunchAgentResult> {
+            self.launched.borrow_mut().push(spec.clone());
+            Ok(self
+                .launch_result
+                .borrow()
+                .clone()
+                .unwrap_or(LaunchAgentResult {
+                    address: "t99".into(),
+                    first_message_sent: Some(true),
+                    first_message_reason: None,
+                }))
+        }
+        fn wait_terminal(&self, _target: &str, _timeout: Option<u64>) -> Result<WaitOutcome> {
+            Ok(self.wait_result.borrow().clone().unwrap_or(WaitOutcome {
+                ended: true,
+                reason: "status".into(),
+                status: Some("done".into()),
+                exit_code: None,
+            }))
+        }
+        fn send_message(
+            &self,
+            _target: &str,
+            _text: &str,
+            _wait: bool,
+            _timeout: Option<u64>,
+        ) -> std::result::Result<SendOutcome, HcError> {
+            self.send_result
+                .borrow_mut()
+                .take()
+                .unwrap_or(Ok(SendOutcome {
+                    status: Some("done".into()),
+                }))
+        }
+        fn read(&self, _address: &str) -> Result<String> {
+            Ok(self.read_output.borrow().clone())
+        }
+        fn kill(&self, address: &str) -> Result<()> {
+            self.killed.borrow_mut().push(address.to_owned());
+            Ok(())
+        }
+        fn remove(&self, address: &str) -> Result<()> {
+            self.removed.borrow_mut().push(address.to_owned());
+            Ok(())
+        }
+        fn list_live_by_labels(
+            &self,
+            _labels: &[(String, String)],
+        ) -> Result<Vec<LiveTerminalBrief>> {
+            Ok(self.live_list.borrow().clone())
+        }
+    }
+
+    #[test]
+    fn wake_open_attaches_space_and_checks_first_message() {
+        let core = FakeCore::default();
+        let req = WakeRequest {
+            template: Some("reviewer".into()),
+            command: vec![],
+            task: Some("Review PR".into()),
+            space: Some("sp123".into()),
+            cwd: Some(PathBuf::from("/tmp")),
+            name: Some("review".into()),
+            mode: WakeMode::Open,
+            timeout: None,
+            keep: false,
+        };
+        let report = wake(&core, &req).unwrap();
+        assert_eq!(report.terminal, "t99");
+        assert_eq!(report.mode, WakeMode::Open);
+        assert!(!report.cleaned_up);
+        assert!(core.killed.borrow().is_empty());
+        assert_eq!(
+            core.launched.borrow()[0].labels,
+            vec![("herdr.space".into(), "sp123".into())]
+        );
+
+        *core.launch_result.borrow_mut() = Some(LaunchAgentResult {
+            address: "t100".into(),
+            first_message_sent: Some(false),
+            first_message_reason: Some("trust dialog".into()),
+        });
+        let err = wake(&core, &req).unwrap_err();
+        assert!(format!("{:#}", err.source).contains("trust dialog"));
+    }
+
+    #[test]
+    fn wake_wait_cleans_up_on_done_and_preserves_blocked() {
+        let core = FakeCore::default();
+        *core.read_output.borrow_mut() = "summary line".into();
+        let req = WakeRequest {
+            template: Some("reviewer".into()),
+            command: vec![],
+            task: Some("Review".into()),
+            space: Some("sp123".into()),
+            cwd: None,
+            name: None,
+            mode: WakeMode::Wait,
+            timeout: Some(60),
+            keep: false,
+        };
+        let report = wake(&core, &req).unwrap();
+        assert!(report.cleaned_up);
+        assert_eq!(report.output.as_deref(), Some("summary line"));
+        assert_eq!(*core.killed.borrow(), vec!["t99".to_owned()]);
+        assert_eq!(*core.removed.borrow(), vec!["t99".to_owned()]);
+
+        let blocked_core = FakeCore::default();
+        *blocked_core.wait_result.borrow_mut() = Some(WaitOutcome {
+            ended: true,
+            reason: "status".into(),
+            status: Some("blocked".into()),
+            exit_code: None,
+        });
+        let report = wake(&blocked_core, &req).unwrap();
+        assert!(!report.cleaned_up);
+        assert_eq!(report.status.as_deref(), Some("blocked"));
+        assert!(blocked_core.killed.borrow().is_empty());
+        assert!(blocked_core.removed.borrow().is_empty());
+    }
+
+    #[test]
+    fn send_refuses_blocked_and_supports_ensure_on_not_found() {
+        let core = FakeCore::default();
+        *core.send_result.borrow_mut() = Some(Err(HcError::Blocked("permission".into())));
+        let req = SendRequest {
+            agent: Some("triage".into()),
+            labels: vec![],
+            space: None,
+            text: "Check CI".into(),
+            wait: false,
+            timeout: None,
+            ensure_template: None,
+            cwd: None,
+        };
+        let err = send(&core, &req).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Blocked);
+
+        // NotFound without --ensure fails with NotFound.
+        *core.send_result.borrow_mut() = Some(Err(HcError::NotFound("no terminal".into())));
+        let err = send(&core, &req).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotFound);
+
+        // NotFound with --ensure launches the template with keep=true.
+        *core.send_result.borrow_mut() = Some(Err(HcError::NotFound("no terminal".into())));
+        let ensure_req = SendRequest {
+            space: Some("sp1".into()),
+            ensure_template: Some("triage-tpl".into()),
+            ..req
+        };
+        let report = send(&core, &ensure_req).unwrap();
+        assert!(report.spawned);
+        assert_eq!(report.terminal, "t99");
+        assert!(core.launched.borrow()[0].keep);
+    }
+}
