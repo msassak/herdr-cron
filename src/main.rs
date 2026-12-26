@@ -3,6 +3,7 @@ mod config;
 mod daemon;
 #[cfg(target_os = "macos")]
 mod doctor;
+mod events;
 mod hc;
 mod ledger;
 mod logging;
@@ -70,6 +71,18 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Watch for scheduler, crontab, or run history changes.
+    Events {
+        /// Emit newline-delimited JSON events.
+        #[arg(long)]
+        json: bool,
+        /// Exit after the first change event (or timeout).
+        #[arg(long)]
+        once: bool,
+        /// Stop waiting after this many seconds.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=600))]
+        timeout: Option<u64>,
+    },
     /// Check the schedule, login setup, and current service state without changing them.
     #[cfg(target_os = "macos")]
     Doctor,
@@ -101,6 +114,7 @@ impl Command {
             Self::Check { json: true, .. }
                 | Self::History { json: true, .. }
                 | Self::Status { json: true }
+                | Self::Events { json: true, .. }
         )
     }
 }
@@ -131,7 +145,7 @@ fn login_home() -> Result<PathBuf> {
 fn print_check(jobs: &[schedule::Job], zone: Tz, count: u32, now: DateTime<Utc>) {
     println!("{} job(s) · {zone}", jobs.len());
     for job in jobs {
-        println!("line {}: {}", job.line, job.command);
+        println!("line {}: {}  {}", job.line, job.schedule, job.command);
         let mut cursor = now;
         for _ in 0..count {
             let Some(next) = job.next_after(cursor, zone) else {
@@ -202,10 +216,16 @@ fn print_history(runs: Vec<ledger::Run>) {
     }
 }
 
-fn inspect_status(
+struct ServiceContext {
+    settings: config::Settings,
+    #[cfg(target_os = "macos")]
+    spec: daemon::AgentSpec,
+}
+
+fn load_service_context(
     state_dir: Option<PathBuf>,
     timezone: Option<Tz>,
-) -> Result<output::StatusReport, CliError> {
+) -> Result<ServiceContext, CliError> {
     #[cfg(target_os = "macos")]
     let settings = login_settings(state_dir, timezone).with_kind(ErrorKind::Config)?;
     #[cfg(not(target_os = "macos"))]
@@ -229,20 +249,38 @@ fn inspect_status(
     }
 
     #[cfg(target_os = "macos")]
-    {
+    let spec = {
         let hc = settings.hc_executable().with_kind(ErrorKind::Config)?;
         let program = std::env::current_exe()
             .context("locate herdr-cron executable")
             .with_kind(ErrorKind::Config)?;
-        let spec = daemon::AgentSpec {
+        daemon::AgentSpec {
             home: settings.home.clone(),
             program,
             environment: settings.service_env(&hc),
-        };
-        Ok(output::StatusReport::from(daemon::inspect(&spec)))
+        }
+    };
+
+    Ok(ServiceContext {
+        settings,
+        #[cfg(target_os = "macos")]
+        spec,
+    })
+}
+
+fn inspect_status(
+    state_dir: Option<PathBuf>,
+    timezone: Option<Tz>,
+) -> Result<output::StatusReport, CliError> {
+    let ctx = load_service_context(state_dir, timezone)?;
+    #[cfg(target_os = "macos")]
+    {
+        let _ = ctx.settings;
+        Ok(output::StatusReport::from(daemon::inspect(&ctx.spec)))
     }
     #[cfg(not(target_os = "macos"))]
     {
+        let _ = ctx.settings;
         Ok(output::StatusReport::unmanaged())
     }
 }
@@ -351,6 +389,25 @@ fn run(cli: Cli) -> Result<(), CliError> {
             } else {
                 print!("{}", report.render_human());
             }
+        }
+        Command::Events {
+            json,
+            once,
+            timeout,
+        } => {
+            let ctx = load_service_context(cli.state_dir, cli.timezone)?;
+            let options = events::WatchOptions {
+                once,
+                timeout: timeout.map(std::time::Duration::from_secs),
+                interval: events::DEFAULT_POLL_INTERVAL,
+            };
+            events::watch(
+                &ctx.settings,
+                #[cfg(target_os = "macos")]
+                &ctx.spec,
+                options,
+                json,
+            )?;
         }
         #[cfg(target_os = "macos")]
         Command::Doctor => {

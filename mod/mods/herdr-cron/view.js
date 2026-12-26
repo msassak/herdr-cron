@@ -279,7 +279,7 @@ function renderRunning({ liveTerminals, historyRuns, timeZone, nowMs, t, onPeek 
 function renderSchedule({ snap, monoFont, t }) {
   const jobs = snap.check?.jobs ?? [];
   const rows = jobs.map((job, idx) => {
-    const expr = snap.crontabLines?.[job.line]?.schedule ?? "";
+    const expr = job.schedule ?? "";
     return h_flex()
       .id(`cron-sched-${idx}`)
       .px(6)

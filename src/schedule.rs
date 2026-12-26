@@ -7,6 +7,7 @@ use std::collections::HashMap;
 #[derive(Clone, Debug)]
 pub struct Job {
     pub id: String,
+    pub schedule: String,
     pub command: String,
     pub line: usize,
     minute: Field,
@@ -154,6 +155,7 @@ fn parse_line(line: &str, line_number: usize) -> Result<Job> {
 
     Ok(Job {
         id,
+        schedule: normalized,
         command,
         line: line_number,
         minute,

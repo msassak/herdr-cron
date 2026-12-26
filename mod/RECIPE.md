@@ -23,7 +23,7 @@ State dot colors: `running` uses `ansi2` (fallback `done`), `stopped` and `unman
 - **Narrow rail click:** Clicking the rail icon sets `shared("sidebar.collapsed", false)`, widens `sidebar` to `shared("sidebar.width") ?? 268`, and resizes the Cron block to `weight: 1`.
 - **Click a running job:** Runs `terminal.peek` for that terminal's address.
 - **Click a recent run:** Toggles its monospace output tail inline (only rows with output or detail are clickable). Clicking the copy icon in the upper right of the output box copies the text via `cx.write_to_clipboard` and switches to a green check icon for 1.5 s.
-- **Refresh:** Loads on start, whenever the set of live `herdr-cron=true` terminals changes, whenever `~/.config/herdr-cron/` or the configured crontab's parent directory changes (`watchFolder`), and every 30 s while `window()?.visible` is not `false`. Skips `cx.notify()` when the snapshot and displayed minute bucket are unchanged.
+- **Refresh:** Loads on start, whenever the set of live `herdr-cron=true` terminals changes, and whenever `herdr-cron events --json --once --timeout 30` reports a `daemon_changed`, `crontab_changed`, or `run_changed` event. Pauses the event loop while `window()?.visible` is `false` and skips `cx.notify()` when the snapshot and displayed minute bucket are unchanged.
 - **Read-only:** Closing Herdr or unloading the mod does not affect the `herdr-cron` scheduler.
 
 ## Built from
@@ -34,18 +34,18 @@ State dot colors: `running` uses `ansi2` (fallback `done`), `stopped` and `unman
   ```
 - **Mod files (`mods/herdr-cron/`):**
   - `mod.json`: `{ "place": "none" }`.
-  - `main.js`: `HerdrCron` view, layout lookup (`findOwnBlock`, `findById`), `watchFolder` lifecycle, 30 s timer, change-checked refresh.
-  - `data.js`: Pure `config.toml` (`crontab = ...`) and crontab line parsers, relative/local time formatters, `exec` + `readTextFile` queries.
+  - `main.js`: `HerdrCron` view, layout lookup (`findOwnBlock`, `findById`), `events --json --once` loop, change-checked refresh.
+  - `data.js`: Pure relative/local time formatters and `exec` CLI JSON queries (`status`, `check`, `history`, `events`).
   - `view.js`: Pure GPUI-kit builders for rail, collapsed, and expanded views.
   - `clock.svg`, `copy.svg`, `check.svg`: 24 × 24 stroke icons.
-- **`herdr` APIs used:** `checking`, `exec`, `home`, `layout`, `readTextFile`, `run`, `setShared`, `settings`, `shared`, `terminals`, `theme`, `watchFolder`, `window`.
+- **`herdr` APIs used:** `checking`, `exec`, `home`, `layout`, `run`, `setShared`, `settings`, `shared`, `terminals`, `theme`, `window`.
 - **Commands invoked:** `layout.resize`, `terminal.peek`.
-- **External programs run:** `herdr-cron` (fallback `~/.local/bin/herdr-cron`) with `status --json`, `check --json --next 1`, and `history --json --limit 5`.
-- **Files read outside the mod folder:** `~/.config/herdr-cron/config.toml` and the configured crontab file.
+- **External programs run:** `herdr-cron` (fallback `~/.local/bin/herdr-cron`) with `status --json`, `check --json --next 1`, `history --json --limit 5`, and `events --json --once --timeout 30`.
+- **Files read outside the mod folder:** None (all state comes from `herdr-cron` JSON commands).
 
 ## Watch out
 
-- `herdr-app check` runs `init()`; `main.js` checks `checking()` and skips `exec`, `watchFolder`, and timers during check.
+- `herdr-app check` runs `init()`; `main.js` checks `checking()` and skips `exec` and the event loop during check.
 - QuickJS / gpui-shell `Intl.DateTimeFormat` may not carry full IANA timezone tables, so `formatClockTime` formats timestamps in the machine's local timezone via `Date.prototype.getHours()` / `getMinutes()`.
 - Editing files behind a symlinked mod folder does not always trigger macOS FSEvents on `~/.config/herdr-app/mods/`; run `touch -h ~/.config/herdr-app/mods/herdr-cron` during development to reload.
 - `status --json` requires `config.toml` to exist and be valid; missing or broken config surfaces as an error banner in the header.

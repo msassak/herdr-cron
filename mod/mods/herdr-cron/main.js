@@ -11,21 +11,22 @@ import {
   shared,
   terminals,
   theme,
-  watchFolder,
   window,
 } from "herdr";
 import {
-  defaultConfigDir,
   fetchSnapshot,
   liveCronTerminals,
   snapshotSignature,
   terminalKey,
+  waitEvent,
 } from "./data.js";
 import { renderCollapsed, renderExpanded, renderRail } from "./view.js";
 
 const COLLAPSED_PX = 37;
 const RAIL_THRESHOLD = 160;
-const REFRESH_MS = 30000;
+const EVENT_TIMEOUT_SEC = 30;
+const HIDDEN_POLL_MS = 2000;
+const RETRY_DELAY_MS = 5000;
 
 function findById(node, id) {
   if (node?.id === id) return node;
@@ -69,43 +70,58 @@ export default class HerdrCron extends View {
     this.copiedTimer = null;
     this.loading = false;
     this.refreshQueued = false;
-    this.watchers = new Map();
+    this.closed = false;
 
     if (checking()) return;
 
-    this.syncWatchers([defaultConfigDir()], cx);
     this.refresh(cx);
+    this.startEventLoop(cx);
+  }
 
-    cx.timer.every(REFRESH_MS, (cx) => {
-      if (window()?.visible === false) return;
-      this.refresh(cx);
+  close() {
+    this.closed = true;
+    this.copiedTimer?.cancel?.();
+  }
+
+  startEventLoop(cx) {
+    cx.spawn(async (cx) => {
+      let wasHidden = false;
+      while (!this.closed) {
+        if (window()?.visible === false) {
+          wasHidden = true;
+          await cx.sleep(HIDDEN_POLL_MS);
+          continue;
+        }
+        if (wasHidden) {
+          wasHidden = false;
+          this.refresh(cx);
+        }
+
+        const ev = await waitEvent(this.binRef, EVENT_TIMEOUT_SEC);
+        if (this.closed) break;
+
+        if (ev.changed) {
+          this.refresh(cx);
+        } else if (ev.notFound || ev.failed) {
+          this.refresh(cx);
+          await cx.sleep(RETRY_DELAY_MS);
+        } else {
+          this.tickMinuteIfNeeded(cx);
+        }
+      }
     });
   }
 
-  syncWatchers(dirs, cx) {
-    const wanted = new Set(dirs.filter(Boolean));
-    for (const [dir, entry] of this.watchers.entries()) {
-      if (!wanted.has(dir)) {
-        entry.stopped = true;
-        entry.pending?.cancel?.();
-        this.watchers.delete(dir);
-      }
-    }
-    for (const dir of wanted) {
-      if (this.watchers.has(dir)) continue;
-      const entry = { stopped: false, pending: null };
-      this.watchers.set(dir, entry);
-      cx.spawn(async (cx) => {
-        while (!entry.stopped) {
-          entry.pending = watchFolder(dir);
-          const changed = await entry.pending;
-          entry.pending = null;
-          if (entry.stopped) break;
-          if (Array.isArray(changed) && changed.length > 0) {
-            this.refresh(cx);
-          }
-        }
-      });
+  tickMinuteIfNeeded(cx) {
+    const minuteBucket = Math.floor(Date.now() / 60000);
+    if (minuteBucket === this.lastMinuteBucket) return;
+    const hasDynamicTime =
+      isExpanded() &&
+      ((this.snap?.check?.jobs?.length ?? 0) > 0 ||
+        liveCronTerminals(terminals()).length > 0);
+    if (hasDynamicTime) {
+      this.lastMinuteBucket = minuteBucket;
+      cx.notify();
     }
   }
 
@@ -118,7 +134,7 @@ export default class HerdrCron extends View {
     cx.spawn(async (cx) => {
       try {
         const next = await fetchSnapshot(this.binRef);
-        this.syncWatchers(next.watchDirs, cx);
+        if (this.closed) return;
         const sig = snapshotSignature(next);
         const minuteBucket = Math.floor(Date.now() / 60000);
         const hasDynamicTime =
@@ -135,7 +151,7 @@ export default class HerdrCron extends View {
         }
       } finally {
         this.loading = false;
-        if (this.refreshQueued) {
+        if (this.refreshQueued && !this.closed) {
           this.refreshQueued = false;
           this.refresh(cx);
         }

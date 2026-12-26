@@ -117,7 +117,7 @@ fn check_lists_upcoming_runs_in_selected_zone() -> anyhow::Result<()> {
         .output()?;
     assert!(result.status.success(), "{:?}", result);
     let output = String::from_utf8(result.stdout)?;
-    assert!(output.contains("line 2: echo hello"));
+    assert!(output.contains("line 2: */15 * * * MON-FRI  echo hello"));
     let instant = chrono::DateTime::parse_from_rfc3339(output.lines().last().unwrap().trim())?;
     assert_eq!(instant.timestamp() % 900, 0);
     assert_eq!(instant.offset().local_minus_utc(), 0);
@@ -195,7 +195,7 @@ fn check_uses_configured_crontab_without_requiring_hc() -> anyhow::Result<()> {
     assert!(result.status.success(), "{result:?}");
     let output = String::from_utf8(result.stdout)?;
     assert!(output.contains("1 job(s) · UTC"));
-    assert!(output.contains("line 1: echo weekly-job"));
+    assert!(output.contains("line 1: 0 9 * * MON  echo weekly-job"));
     Ok(())
 }
 
@@ -364,6 +364,7 @@ fn check_json_emits_schedule_with_utc_timestamps() -> anyhow::Result<()> {
     let jobs = value["jobs"].as_array().unwrap();
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0]["line"], 2);
+    assert_eq!(jobs[0]["schedule"], "*/15 * * * *");
     assert_eq!(jobs[0]["command"], "echo hello");
     assert!(jobs[0]["id"].as_str().is_some_and(|s| !s.is_empty()));
     let next = jobs[0]["next"].as_array().unwrap();
@@ -570,5 +571,61 @@ fn status_reports_human_and_json_with_valid_config() -> anyhow::Result<()> {
         assert_eq!(value["runtime"], "unmanaged");
     }
     assert!(value["detail"].is_array());
+    Ok(())
+}
+
+#[test]
+fn events_json_once_times_out_and_detects_crontab_change() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = tempfile::tempdir()?;
+    let config = home.path().join(".config/herdr-cron");
+    fs::create_dir_all(&config)?;
+    fs::write(config.join("config.toml"), "timezone = \"UTC\"\n")?;
+    let crontab = config.join("crontab");
+    fs::write(&crontab, "0 9 * * * echo one\n")?;
+    let hc = home.path().join("hc");
+    fs::write(&hc, "#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(&hc, fs::Permissions::from_mode(0o700))?;
+
+    // No change within timeout: exits 0 with empty stdout.
+    let quiet = cli(home.path())
+        .env("HERDR_CRON_HC", &hc)
+        .args(["events", "--json", "--once", "--timeout", "1"])
+        .output()?;
+    assert!(quiet.status.success(), "{quiet:?}");
+    assert!(quiet.stdout.is_empty(), "{quiet:?}");
+    assert!(quiet.stderr.is_empty(), "{quiet:?}");
+
+    // Modify crontab while events is waiting: emits crontab_changed and exits 0.
+    let child = cli(home.path())
+        .env("HERDR_CRON_HC", &hc)
+        .args(["events", "--json", "--once", "--timeout", "5"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    fs::write(&crontab, "*/5 * * * * echo two\n")?;
+    let out = child.wait_with_output()?;
+    assert!(out.status.success(), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    let event: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(event["event"], "crontab_changed");
+    assert_eq!(event["crontab"], crontab.to_string_lossy().as_ref());
+    assert!(event["timestamp"].as_str().unwrap().ends_with('Z'));
+    Ok(())
+}
+
+#[test]
+fn events_json_fails_on_missing_config() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let result = cli(dir.path())
+        .env("TZ", "UTC")
+        .args(["events", "--json", "--once", "--timeout", "1"])
+        .output()?;
+    assert!(!result.status.success(), "{result:?}");
+    assert!(result.stdout.is_empty(), "{result:?}");
+    let err: serde_json::Value = serde_json::from_slice(&result.stderr)?;
+    assert_eq!(err["error"]["kind"], "config");
     Ok(())
 }

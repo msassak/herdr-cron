@@ -85,6 +85,7 @@ pub struct CheckReport {
 pub struct CheckJob {
     pub id: String,
     pub line: usize,
+    pub schedule: String,
     pub command: String,
     pub next: Vec<String>,
 }
@@ -109,6 +110,7 @@ impl CheckReport {
                 CheckJob {
                     id: job.id.clone(),
                     line: job.line,
+                    schedule: job.schedule.clone(),
                     command: job.command.clone(),
                     next,
                 }
@@ -314,6 +316,7 @@ mod tests {
                 "jobs": [{
                     "id": expected_id,
                     "line": 2,
+                    "schedule": "0 9 * * MON",
                     "command": "echo hi",
                     "next": [
                         "2026-04-13T13:00:00Z",
