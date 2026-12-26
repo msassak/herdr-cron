@@ -260,6 +260,7 @@ function renderSchedule({ snap, nowMs, t, onOpenConfig }) {
   const rows = items.map((item, idx) => {
     const rel = formatRelative(item.atMs, nowMs);
     const clock = formatClockTime(item.atMs, timeZone, nowMs);
+    const label = item.name || item.command;
     return h_flex()
       .id(`cron-sched-${idx}`)
       .w_full()
@@ -269,6 +270,7 @@ function renderSchedule({ snap, nowMs, t, onOpenConfig }) {
       .items_center()
       .rounded(6)
       .text_size(11.5)
+      .when(Boolean(item.name), (el) => el.tooltip(item.command))
       .child(div().flex_none().text_color(t.foreground).child(rel))
       .child(div().flex_none().text_size(10.5).text_color(t.dim).child(clock))
       .child(
@@ -277,7 +279,7 @@ function renderSchedule({ snap, nowMs, t, onOpenConfig }) {
           .min_w(0)
           .truncate()
           .text_color(t.muted)
-          .child(item.command)
+          .child(label)
       );
   });
 
@@ -485,9 +487,10 @@ function renderJobs({
       .text_color(isOpen ? t.foreground : t.muted)
       .hover((s) => s.bg(t.hover).text_color(t.foreground))
       .cursor_pointer()
+      .when(Boolean(job.name), (el) => el.tooltip(job.command))
       .on_hover((on, cx) => onHoverJob(job.id, on, cx))
       .on_click((_e, cx) => onToggleJob(job.id, cx))
-      .child(div().flex_1().min_w(0).truncate().child(job.command))
+      .child(div().flex_1().min_w(0).truncate().child(job.name || job.command))
       .when(showCopy, (el) =>
         el.child(
           copyButton({

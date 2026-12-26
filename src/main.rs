@@ -148,7 +148,13 @@ fn login_home() -> Result<PathBuf> {
 fn print_check(jobs: &[schedule::Job], zone: Tz, count: u32, now: DateTime<Utc>) {
     println!("{} job(s) · {zone}", jobs.len());
     for job in jobs {
-        println!("line {}: {}  {}", job.line, job.schedule, job.command);
+        match &job.name {
+            Some(name) => println!(
+                "line {} ({name}): {}  {}",
+                job.line, job.schedule, job.command
+            ),
+            None => println!("line {}: {}  {}", job.line, job.schedule, job.command),
+        }
         let mut cursor = now;
         for _ in 0..count {
             let Some(next) = job.next_after(cursor, zone) else {

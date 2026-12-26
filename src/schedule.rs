@@ -7,6 +7,7 @@ use std::collections::HashMap;
 #[derive(Clone, Debug)]
 pub struct Job {
     pub id: String,
+    pub name: Option<String>,
     pub schedule: String,
     pub command: String,
     pub line: usize,
@@ -92,18 +93,46 @@ impl Job {
     }
 }
 
+fn parse_name_comment(line: &str) -> Option<Result<String>> {
+    let rest = line.strip_prefix('#')?.trim_start();
+    let after = rest.strip_prefix("name:")?;
+    let label = after.trim();
+    if label.is_empty() {
+        Some(Err(anyhow::anyhow!("empty job name")))
+    } else {
+        Some(Ok(label.to_owned()))
+    }
+}
+
 pub fn parse(input: &str) -> Result<Vec<Job>> {
     let mut seen = HashMap::new();
+    let mut seen_names = HashMap::new();
     let mut jobs = Vec::new();
+    let mut pending_name: Option<String> = None;
     for (index, raw) in input.lines().enumerate() {
         let line = raw.trim_start();
-        if line.is_empty() || line.starts_with('#') {
+        let number = index + 1;
+        if line.is_empty() {
+            pending_name = None;
             continue;
         }
-        let number = index + 1;
-        let job = parse_line(line, number).with_context(|| format!("line {number}"))?;
+        if line.starts_with('#') {
+            pending_name = match parse_name_comment(line) {
+                Some(Ok(name)) => Some(name),
+                Some(Err(err)) => return Err(err).with_context(|| format!("line {number}")),
+                None => None,
+            };
+            continue;
+        }
+        let mut job = parse_line(line, number).with_context(|| format!("line {number}"))?;
+        job.name = pending_name.take();
         if let Some(previous) = seen.insert(job.id.clone(), number) {
             bail!("line {number}: duplicate job from line {previous}");
+        }
+        if let Some(name) = &job.name
+            && let Some(previous) = seen_names.insert(name.clone(), number)
+        {
+            bail!("line {number}: duplicate job name `{name}` from line {previous}");
         }
         jobs.push(job);
     }
@@ -155,6 +184,7 @@ fn parse_line(line: &str, line_number: usize) -> Result<Job> {
 
     Ok(Job {
         id,
+        name: None,
         schedule: normalized,
         command,
         line: line_number,
@@ -368,5 +398,49 @@ mod tests {
         assert!(format!("{:#}", parse("FOO=bar\n").unwrap_err()).contains("environment"));
         assert!(format!("{:#}", parse("* * * * * echo %data").unwrap_err()).contains("percent"));
         assert!(format!("{:#}", parse("61 * * * * run").unwrap_err()).contains("minute"));
+    }
+
+    #[test]
+    fn parses_job_names_resets_on_gap_and_preserves_id() {
+        let crontab = "\
+# name: Review yesterday's commits
+0 8 * * 1-5 echo review
+# name: Detached by blank line
+
+*/5 * * * * echo unnamed1
+# name: Detached by comment
+# ordinary comment
+*/10 * * * * echo unnamed2
+";
+        let jobs = parse(crontab).unwrap();
+        assert_eq!(jobs.len(), 3);
+        assert_eq!(jobs[0].name.as_deref(), Some("Review yesterday's commits"));
+        assert_eq!(jobs[1].name, None);
+        assert_eq!(jobs[2].name, None);
+
+        // Renaming preserves job.id so run history stays linked.
+        let renamed = parse("# name: Morning review\n0 8 * * 1-5 echo review\n").unwrap();
+        assert_eq!(renamed[0].id, jobs[0].id);
+        assert_eq!(renamed[0].name.as_deref(), Some("Morning review"));
+    }
+
+    #[test]
+    fn rejects_empty_and_duplicate_job_names() {
+        let empty = parse("# name:   \n* * * * * echo hi\n").unwrap_err();
+        let msg = format!("{empty:#}");
+        assert!(
+            msg.contains("line 1") && msg.contains("empty job name"),
+            "{msg}"
+        );
+
+        let dup = parse("# name: Same\n* * * * * echo a\n# name: Same\n*/5 * * * * echo b\n")
+            .unwrap_err();
+        let msg = format!("{dup:#}");
+        assert!(
+            msg.contains("line 4")
+                && msg.contains("duplicate job name `Same`")
+                && msg.contains("line 2"),
+            "{msg}"
+        );
     }
 }

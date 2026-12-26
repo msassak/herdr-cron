@@ -84,6 +84,7 @@ pub struct CheckReport {
 #[derive(Debug, Serialize)]
 pub struct CheckJob {
     pub id: String,
+    pub name: Option<String>,
     pub line: usize,
     pub schedule: String,
     pub command: String,
@@ -109,6 +110,7 @@ impl CheckReport {
                 .collect();
                 CheckJob {
                     id: job.id.clone(),
+                    name: job.name.clone(),
                     line: job.line,
                     schedule: job.schedule.clone(),
                     command: job.command.clone(),
@@ -300,7 +302,7 @@ mod tests {
 
     #[test]
     fn check_report_serializes_expected_shape_in_utc() {
-        let jobs = schedule::parse("# comment\n0 9 * * MON echo hi\n").unwrap();
+        let jobs = schedule::parse("# name: Weekly greet\n0 9 * * MON echo hi\n").unwrap();
         let expected_id = jobs[0].id.clone();
         let now = Utc.with_ymd_and_hms(2026, 4, 13, 0, 0, 0).unwrap(); // Monday
         let zone: Tz = "America/New_York".parse().unwrap();
@@ -315,6 +317,7 @@ mod tests {
                 "timezone": "America/New_York",
                 "jobs": [{
                     "id": expected_id,
+                    "name": "Weekly greet",
                     "line": 2,
                     "schedule": "0 9 * * MON",
                     "command": "echo hi",

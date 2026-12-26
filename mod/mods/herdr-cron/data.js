@@ -156,6 +156,7 @@ export function upcomingRuns(checkData) {
     .filter((j) => Array.isArray(j.next) && j.next.length > 0)
     .map((j) => ({
       id: j.id,
+      name: j.name ?? null,
       line: j.line,
       command: j.command,
       at: j.next[0],

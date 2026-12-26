@@ -344,7 +344,7 @@ fn serve_reloads_a_valid_crontab_and_warns_until_an_invalid_one_is_fixed() -> an
 fn check_json_emits_schedule_with_utc_timestamps() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let crontab = dir.path().join("crontab");
-    fs::write(&crontab, "# sample\n*/15 * * * * echo hello\n")?;
+    fs::write(&crontab, "# name: Say hello\n*/15 * * * * echo hello\n")?;
     let result = cli(dir.path())
         .args([
             "check",
@@ -363,9 +363,22 @@ fn check_json_emits_schedule_with_utc_timestamps() -> anyhow::Result<()> {
     assert_eq!(value["timezone"], "America/New_York");
     let jobs = value["jobs"].as_array().unwrap();
     assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0]["name"], "Say hello");
     assert_eq!(jobs[0]["line"], 2);
     assert_eq!(jobs[0]["schedule"], "*/15 * * * *");
     assert_eq!(jobs[0]["command"], "echo hello");
+
+    // Plain check prints the name too.
+    let plain = cli(dir.path())
+        .args(["check", "--timezone", "UTC", "--next", "1"])
+        .arg(&crontab)
+        .output()?;
+    assert!(plain.status.success(), "{plain:?}");
+    let plain_out = String::from_utf8(plain.stdout)?;
+    assert!(
+        plain_out.contains("line 2 (Say hello): */15 * * * *  echo hello"),
+        "{plain_out}"
+    );
     assert!(jobs[0]["id"].as_str().is_some_and(|s| !s.is_empty()));
     let next = jobs[0]["next"].as_array().unwrap();
     assert_eq!(next.len(), 2);
