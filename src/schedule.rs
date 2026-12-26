@@ -93,15 +93,10 @@ impl Job {
     }
 }
 
-fn parse_name_comment(line: &str) -> Option<Result<String>> {
+fn parse_name_comment(line: &str) -> Option<String> {
     let rest = line.strip_prefix('#')?.trim_start();
-    let after = rest.strip_prefix("name:")?;
-    let label = after.trim();
-    if label.is_empty() {
-        Some(Err(anyhow::anyhow!("empty job name")))
-    } else {
-        Some(Ok(label.to_owned()))
-    }
+    let label = rest.strip_prefix("name:")?.trim();
+    (!label.is_empty()).then(|| label.to_owned())
 }
 
 pub fn parse(input: &str) -> Result<Vec<Job>> {
@@ -117,11 +112,7 @@ pub fn parse(input: &str) -> Result<Vec<Job>> {
             continue;
         }
         if line.starts_with('#') {
-            pending_name = match parse_name_comment(line) {
-                Some(Ok(name)) => Some(name),
-                Some(Err(err)) => return Err(err).with_context(|| format!("line {number}")),
-                None => None,
-            };
+            pending_name = parse_name_comment(line);
             continue;
         }
         let mut job = parse_line(line, number).with_context(|| format!("line {number}"))?;
@@ -425,13 +416,10 @@ mod tests {
     }
 
     #[test]
-    fn rejects_empty_and_duplicate_job_names() {
-        let empty = parse("# name:   \n* * * * * echo hi\n").unwrap_err();
-        let msg = format!("{empty:#}");
-        assert!(
-            msg.contains("line 1") && msg.contains("empty job name"),
-            "{msg}"
-        );
+    fn ignores_empty_name_comment_and_rejects_duplicate_job_names() {
+        let jobs = parse("# name:   \n* * * * * echo hi\n").unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].name, None);
 
         let dup = parse("# name: Same\n* * * * * echo a\n# name: Same\n*/5 * * * * echo b\n")
             .unwrap_err();

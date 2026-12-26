@@ -7,7 +7,7 @@ Goal: make `herdr-cron` ergonomic for scheduling coding agents in the Herdr ecos
 - **Crontab stays standard 5-field cron + `/bin/sh -c`.** No custom DSL. Every scheduled command stays directly runnable and testable from a shell.
 - **Job names via preceding comment:** `# name: <label>` on the line immediately above a job line attaches a human-readable `name: Option<String>` to that job.
   - Blank lines or other comments reset the pending name, so stray comments never attach to a distant job.
-  - Empty `# name:` is a parse error (names its line).
+  - Empty `# name:` is ignored like any other comment (leaves the job unnamed).
   - `job.id` stays the SHA-256 of the normalized schedule fields + command, so renaming a job preserves its run history and overlap identity.
   - Duplicate names across jobs are rejected (or warned? Decision: reject in `parse` so names are unambiguous in UI and logs).
   - Exposed in `check` (human + JSON `jobs[].name`), `history` (when joined/recorded or via `check` in the mod), and the Herdr mod (`SCHEDULE` and `JOBS` display `job.name ?? job.command`; hover copy still copies `job.command`).
