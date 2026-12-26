@@ -16,16 +16,25 @@ mod supervisor;
 use anyhow::{Context, Result, anyhow, ensure};
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory as _, Parser, Subcommand};
 use output::{CliError, ErrorKind, WithKind as _};
 use std::{
     path::{Path, PathBuf},
     process::ExitCode,
 };
 
+const SKILL_MANUAL: &str = include_str!("../SKILL.md");
+
 #[derive(Parser)]
-#[command(version, about = "Schedule commands in Herdr Core terminals")]
+#[command(
+    version,
+    about = "Schedule commands in Herdr Core terminals",
+    after_help = "Agent? Run: herdr-cron --skill"
+)]
 struct Cli {
+    /// Print the agent usage manual and exit.
+    #[arg(long)]
+    skill: bool,
     /// Run history directory (default: $XDG_STATE_HOME/herdr-cron or ~/.local/state/herdr-cron).
     #[arg(long, global = true)]
     state_dir: Option<PathBuf>,
@@ -33,7 +42,7 @@ struct Cli {
     #[arg(long, global = true)]
     timezone: Option<Tz>,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -378,8 +387,8 @@ fn inspect_status(
     }
 }
 
-fn run(cli: Cli) -> Result<(), CliError> {
-    match cli.command {
+fn run(cli: Cli, command: Command) -> Result<(), CliError> {
+    match command {
         Command::Init => match config::init()? {
             config::Init::Created { config, crontab } => {
                 println!("Created {}", config.display());
@@ -711,15 +720,24 @@ fn run(cli: Cli) -> Result<(), CliError> {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-    let is_serve = matches!(cli.command, Command::Serve { .. });
-    let is_json = cli.command.is_json();
+    let mut cli = Cli::parse();
+    if cli.skill {
+        print!("{SKILL_MANUAL}");
+        return ExitCode::SUCCESS;
+    }
+    let Some(command) = cli.command.take() else {
+        let _ = Cli::command().print_help();
+        eprintln!();
+        return ExitCode::from(2);
+    };
+    let is_serve = matches!(command, Command::Serve { .. });
+    let is_json = command.is_json();
     if is_serve {
         logging::init();
     }
     #[cfg(target_os = "macos")]
-    let is_doctor = matches!(cli.command, Command::Doctor);
-    match run(cli) {
+    let is_doctor = matches!(command, Command::Doctor);
+    match run(cli, command) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) if is_serve => {
             log::error!("{:#}", error.source);

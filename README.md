@@ -59,13 +59,18 @@ You need:
 
 | Task | Command |
 |---|---|
-| Recent runs and output | `herdr-cron history` |
+| Recent runs and output | `herdr-cron history` (or `--per-job 5`) |
+| Scheduler status | `herdr-cron status` |
+| Stream change events | `herdr-cron events` (`--json`, `--once`, `--timeout S`) |
 | Scheduler log | `tail -f ~/Library/Logs/herdr-cron/daemon.log` |
 | List job terminals | `hc ls --all --label herdr-cron=true` |
 | Watch a running job | `hc attach <terminal>` (Ctrl+\ detaches) |
+| Wake an agent for a task | `herdr-cron wake --template <tpl> --space <space> "<task>"` |
+| Message an existing agent | `herdr-cron send --agent <name> "<message>"` |
 | Apply `config.toml` changes or an upgrade | `herdr-cron daemon restart` |
 | Pause scheduling | `herdr-cron daemon stop` |
 | Health check | `herdr-cron doctor` |
+| Agent manual | `herdr-cron --skill` |
 
 `doctor` checks your settings, whether the agent starts at login, and whether it is running now. It suggests fixes without changing anything. It uses color in a terminal; set `NO_COLOR=1` for plain text.
 
@@ -119,6 +124,10 @@ cwd = "/Users/you/Work"            # Default: your home directory
 state_dir = "/Users/you/cron-state" # Default: $XDG_STATE_HOME/herdr-cron or ~/.local/state/herdr-cron
 timezone = "America/New_York"     # Default: TZ or system timezone
 hc = "/absolute/path/to/hc"        # Default: find hc on PATH
+wake_mode = "open"                  # Default: "open" (leave agent open) or "wait" (wait + clean up)
+
+[spaces]
+work = "sp2a3e089871ad2f6351e351596bbca352" # Map friendly names to Herdr space IDs for offline resolution
 ```
 
 Relative paths in the file resolve from its directory. Set `hc_session` or `hc_socket` to use a non-default Core. Settings take precedence over environment defaults (`HERDR_CRON_HC`, `HC_SESSION`, `HC_SOCKET`, and `TZ`). Explicit manual CLI options take precedence over the file.
@@ -129,7 +138,7 @@ The LaunchAgent uses the resolved `hc` path, your home, and the relevant XDG and
 
 ## Crontab rules
 
-- Five time fields followed by a `/bin/sh -c` command. Blank lines and full-line comments are ignored. Lists, ranges, steps, month and weekday names, and Sunday as `0` or `7` are supported. When both day fields are restricted, either may match.
+- Five time fields followed by a `/bin/sh -c` command. Blank lines and full-line comments are ignored. A `# name: <label>` comment immediately above a job line gives it a display name in `check` and the Herdr sidebar mod (blank lines or other comments reset it; duplicate names are rejected; renaming preserves job identity and history). Lists, ranges, steps, month and weekday names, and Sunday as `0` or `7` are supported. When both day fields are restricted, either may match.
 - Timezone comes from `--timezone`, `config.toml`, `TZ`, then the system timezone. Use an IANA name such as `America/New_York`. A skipped local time never fires. A repeated local time can fire twice, once per UTC instant, subject to overlap policy.
 - No special `@` schedules, crontab environment assignments, or unescaped `%` stdin syntax. Use `\%` for a literal `%`. Identical job lines are rejected. A job's schedule fields and command define its identity, independent of line order. Editing either creates a new job identity.
 - Edits apply while the scheduler runs (see quick start step 5). Deleting the crontab leaves the running scheduler with no jobs; it won't start again until the crontab exists.

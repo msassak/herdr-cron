@@ -915,3 +915,17 @@ fn wake_and_send_work_against_real_core() -> anyhow::Result<()> {
     assert_eq!(gone.status.code(), Some(3), "{gone:?}");
     Ok(())
 }
+
+#[test]
+fn skill_flag_prints_agent_manual_and_exits_zero() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let result = cli(dir.path()).arg("--skill").output()?;
+    assert!(result.status.success(), "{result:?}");
+    assert!(result.stderr.is_empty(), "{result:?}");
+    let manual = String::from_utf8(result.stdout)?;
+    assert!(manual.contains("herdr-cron wake"), "{manual}");
+    assert!(manual.contains("herdr-cron send"), "{manual}");
+    assert!(manual.contains("# name:"), "{manual}");
+    assert!(manual.contains("--json"), "{manual}");
+    Ok(())
+}
