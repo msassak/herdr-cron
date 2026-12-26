@@ -754,3 +754,164 @@ fn send_json_reports_blocked_error_kind() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires installed hc; starts a private local core"]
+fn wake_and_send_work_against_real_core() -> anyhow::Result<()> {
+    use std::{os::unix::fs::PermissionsExt as _, path::PathBuf};
+
+    struct PrivateCore(PathBuf);
+    impl Drop for PrivateCore {
+        fn drop(&mut self) {
+            let _ = Command::new(&self.0).args(["server", "stop"]).output();
+        }
+    }
+
+    fn shell_quote(path: &Path) -> String {
+        format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+    }
+
+    let dir = tempfile::Builder::new()
+        .prefix("cron-agent-hc-")
+        .tempdir_in("/tmp")?;
+    let wrapper = dir.path().join("private-hc");
+    let mut script = String::from("#!/bin/sh\nunset HC_TERMINAL_ID\n");
+    for (key, name) in [
+        ("HC_SOCKET", "core.sock"),
+        ("HC_SESSION", "session"),
+        ("XDG_CONFIG_HOME", "config"),
+        ("XDG_STATE_HOME", "state"),
+        ("XDG_DATA_HOME", "data"),
+        ("XDG_CACHE_HOME", "cache"),
+        ("XDG_RUNTIME_DIR", "runtime"),
+    ] {
+        let value = if key == "HC_SESSION" {
+            dir.path()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            shell_quote(&dir.path().join(name))
+        };
+        script.push_str(&format!("export {key}={value}\n"));
+    }
+    script.push_str("exec hc \"$@\"\n");
+    fs::write(&wrapper, script)?;
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700))?;
+
+    let private = PrivateCore(wrapper.clone());
+    let started = Command::new(&private.0)
+        .args(["server", "start"])
+        .output()?;
+    anyhow::ensure!(
+        started.status.success(),
+        "private core startup: {started:?}"
+    );
+
+    let home = dir.path().join("home");
+    let cfg = home.join(".config/herdr-cron");
+    fs::create_dir_all(&cfg)?;
+    fs::write(
+        cfg.join("config.toml"),
+        "timezone = \"UTC\"\nwake_mode = \"open\"\n\n[spaces]\nwork = \"sp123abc\"\n",
+    )?;
+
+    // 1. wake --detach into configured space `work` (`sp123abc`).
+    let woke = cli(&home)
+        .env("HERDR_CRON_HC", &wrapper)
+        .args([
+            "wake",
+            "--json",
+            "--space",
+            "work",
+            "--name",
+            "listener",
+            "--detach",
+            "--command",
+            "/bin/sh",
+            "-c",
+            "read -r line; echo GOT:$line",
+        ])
+        .output()?;
+    assert!(woke.status.success(), "{woke:?}");
+    let woke_json: serde_json::Value = serde_json::from_slice(&woke.stdout)?;
+    let listener_id = woke_json["terminal"].as_str().unwrap().to_owned();
+    assert_eq!(woke_json["space"], "sp123abc");
+    assert_eq!(woke_json["cleaned_up"], false);
+
+    let got = Command::new(&private.0)
+        .args(["get", "--json", &listener_id])
+        .output()?;
+    assert!(got.status.success(), "{got:?}");
+    let got_json: serde_json::Value = serde_json::from_slice(&got.stdout)?;
+    assert_eq!(got_json["labels"]["herdr.space"], "sp123abc");
+
+    // 2. send targeting by --space + --agent delivers message to the live terminal.
+    let sent = cli(&home)
+        .env("HERDR_CRON_HC", &wrapper)
+        .args([
+            "send",
+            "--json",
+            "--space",
+            "work",
+            "--agent",
+            "listener",
+            "hello-from-cron",
+        ])
+        .output()?;
+    assert!(sent.status.success(), "{sent:?}");
+    let sent_json: serde_json::Value = serde_json::from_slice(&sent.stdout)?;
+    assert_eq!(sent_json["terminal"], listener_id);
+    assert_eq!(sent_json["spawned"], false);
+
+    let waited = Command::new(&private.0)
+        .args(["wait", "--json", "--timeout", "10", &listener_id])
+        .output()?;
+    assert!(waited.status.success(), "{waited:?}");
+    let read_out = Command::new(&private.0)
+        .args(["read", "--lines", "20", &listener_id])
+        .output()?;
+    let read_text = String::from_utf8(read_out.stdout)?;
+    assert!(read_text.contains("GOT:hello-from-cron"), "{read_text}");
+
+    // 3. send to a missing agent maps real hc exit 3 to kind=not_found.
+    let missing = cli(&home)
+        .env("HERDR_CRON_HC", &wrapper)
+        .args(["send", "--json", "--agent", "no-such-agent", "hi"])
+        .output()?;
+    assert!(!missing.status.success(), "{missing:?}");
+    let missing_err: serde_json::Value = serde_json::from_slice(&missing.stderr)?;
+    assert_eq!(missing_err["error"]["kind"], "not_found");
+
+    // 4. wake --wait captures output and cleans up the terminal on completion.
+    let synced = cli(&home)
+        .env("HERDR_CRON_HC", &wrapper)
+        .args([
+            "wake",
+            "--json",
+            "--wait",
+            "--timeout",
+            "10",
+            "--command",
+            "/bin/sh",
+            "-c",
+            "echo waited-ok",
+        ])
+        .output()?;
+    assert!(synced.status.success(), "{synced:?}");
+    let synced_json: serde_json::Value = serde_json::from_slice(&synced.stdout)?;
+    assert_eq!(synced_json["mode"], "wait");
+    assert_eq!(synced_json["cleaned_up"], true);
+    assert!(
+        synced_json["output"]
+            .as_str()
+            .is_some_and(|s| s.contains("waited-ok")),
+        "{synced_json}"
+    );
+    let gone = Command::new(&private.0)
+        .args(["get", "--json", synced_json["terminal"].as_str().unwrap()])
+        .output()?;
+    assert_eq!(gone.status.code(), Some(3), "{gone:?}");
+    Ok(())
+}

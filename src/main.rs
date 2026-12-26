@@ -94,7 +94,7 @@ enum Command {
         #[arg(long, conflicts_with = "command")]
         template: Option<String>,
         /// Program and arguments to launch instead of a template.
-        #[arg(long, num_args = 1.., conflicts_with = "template")]
+        #[arg(long, num_args = 1.., allow_hyphen_values = true, conflicts_with = "template")]
         command: Vec<String>,
         /// Herdr space ID (`sp...`) or name (resolved via [spaces] or `herdr-app ls`).
         #[arg(long)]
