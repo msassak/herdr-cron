@@ -1,16 +1,16 @@
 # herdr-cron
 
-User-level cron that plays nice with herdr core. herdr-cron runs scheduled commands in attachable hc terminals.
-It's a standalone supervisor built on top of hc and outside of system cron, optimized for herdr use cases including
-waking agents to perform specific tasks.
+herdr-cron is user-level cron that plays nice with herdr core. It's a standalone supervisor built on
+top of hc and outside of system cron, optimized for herdr use cases including waking agents to perform
+specific tasks.
 
 ## Quick start (macOS)
 
 You need:
 
 - A macOS desktop login. SSH-only logins don't start the scheduler.
-- Herdr Core and `hc` ([download](https://herdr.dev/download/)). Check that `hc --version` works. Tested with `hc` 0.1.22.
-- [mise](https://mise.jdx.dev) and a C compiler (Xcode Command Line Tools). SQLite is bundled.
+- Herdr Core and `hc` ([download](https://herdr.dev/download/)).
+- [mise](https://mise.jdx.dev) and a C compiler (Xcode Command Line Tools).
 
 1. **Install**
 
@@ -21,7 +21,7 @@ You need:
    herdr-cron --version
    ```
 
-   If `herdr-cron` is not found, add `~/.local/bin` to `PATH` in your shell profile.
+   If `herdr-cron` is not found after installation, add `~/.local/bin` to `PATH` in your shell profile.
 
 2. **Create a test schedule**
 
@@ -30,7 +30,7 @@ You need:
    herdr-cron check        # shows when it runs next
    ```
 
-   `init` writes to `~/.config/herdr-cron/` (or `$XDG_CONFIG_HOME/herdr-cron/`). If either file already exists, it leaves both alone.
+   `init` writes to `~/.config/herdr-cron/` (or `$XDG_CONFIG_HOME/herdr-cron/`). It won't touch existing files so it is safe to run more than once.
 
 3. **Start it at login**
 
@@ -53,7 +53,7 @@ You need:
    herdr-cron check
    ```
 
-   The scheduler rereads the crontab within about 10 seconds and logs `reloaded crontab`. If the crontab has errors, it keeps the last valid version and logs a warning about every 10 seconds until you fix it. Run `herdr-cron daemon restart` to apply an edit immediately.
+   The scheduler rereads the crontab when it is edited. If the crontab has errors, it keeps the last valid version and logs a warning until they are fixed. Run `herdr-cron daemon restart` to apply an edit immediately.
 
 ## Daily use
 
@@ -72,7 +72,7 @@ You need:
 
 `doctor` checks your settings, whether the agent starts at login, and whether it is running now. It suggests fixes without changing anything. It uses color in a terminal; set `NO_COLOR=1` for plain text.
 
-## Scheduling agents
+### Scheduling agents
 
 Use `herdr-cron wake` and `herdr-cron send` in your crontab (or directly from a shell) to drive agents in Herdr Core:
 
@@ -143,12 +143,12 @@ On macOS, use manual `serve` only for testing, and stop the LaunchAgent first wi
 `config.toml`, next to the crontab, can set any of these:
 
 ```toml
-crontab = "crontab"                 # Default: the sibling crontab file
-cwd = "/Users/you/Work"            # Default: your home directory
-state_dir = "/Users/you/cron-state" # Default: $XDG_STATE_HOME/herdr-cron or ~/.local/state/herdr-cron
-timezone = "America/New_York"     # Default: TZ or system timezone
-hc = "/absolute/path/to/hc"        # Default: find hc on PATH
-wake_mode = "wait"                  # Default: "wait" (wait + clean up) or "open" (leave agent open)
+crontab   = "crontab"                # The name of the crontab file, default: "crontab"
+cwd       = "/Users/you/Work"        # Job CWD, default: your home directory, can be overridden
+state_dir = "/Users/you/cron-state"  # Where cron state is stored, default: $XDG_STATE_HOME/herdr-cron or ~/.local/state/herdr-cron
+timezone  = "America/New_York"       # Cron timezone, default: TZ or system timezone
+hc        = "/absolute/path/to/hc"   # Which hc to use, default: `which hc` on PATH
+wake_mode = "wait"                   # Agent wake mode, default: "wait"
 
 [spaces]
 work = "sp2a3e089871ad2f6351e351596bbca352" # Map friendly names to Herdr space IDs for offline resolution
@@ -158,7 +158,7 @@ Relative paths in the file resolve from its directory. Set `hc_session` or `hc_s
 
 The LaunchAgent uses the resolved `hc` path, your home, and the relevant XDG and Core settings. It doesn't activate mise or read a shell profile. If the scheduler starts Core, jobs may get only the `hc` directory and standard macOS directories on `PATH`. Use absolute tool paths or set `PATH` in your job scripts.
 
-`daemon restart` applies changes to `config.toml`. It checks the crontab first; if the crontab has errors, the running scheduler is left alone. The LaunchAgent also records the `hc` path and Core settings. If `doctor` reports that the LaunchAgent does not match your settings (for example, after changing `hc`, `hc_session`, or `hc_socket`), run `herdr-cron daemon install` again. An unchanged install leaves a running scheduler alone. Run `daemon install` from the installed copy in `~/.local/bin`, not from a build directory.
+Run `daemon restart` to pick up changes to `config.toml`. It checks the crontab first; if the crontab has errors, the running scheduler is left alone. The LaunchAgent also records the `hc` path and Core settings. If `doctor` reports that the LaunchAgent does not match your settings (for example, after changing `hc`, `hc_session`, or `hc_socket`), run `herdr-cron daemon install` again. An unchanged install leaves a running scheduler alone. Run `daemon install` from the installed copy in `~/.local/bin`, not from a build directory.
 
 ## Crontab rules
 
@@ -166,11 +166,11 @@ The LaunchAgent uses the resolved `hc` path, your home, and the relevant XDG and
 - Timezone comes from `--timezone`, `config.toml`, `TZ`, then the system timezone. Use an IANA name such as `America/New_York`. A skipped local time never fires. A repeated local time can fire twice, once per UTC instant, subject to overlap policy.
 - No special `@` schedules, crontab environment assignments, or unescaped `%` stdin syntax. Use `\%` for a literal `%`. Identical job lines are rejected. A job's schedule fields and command define its identity, independent of line order. Editing either creates a new job identity.
 - Edits apply while the scheduler runs (see quick start step 5). Deleting the crontab leaves the running scheduler with no jobs; it won't start again until the crontab exists.
-- Jobs start in `$HOME` unless `cwd` or `serve --cwd` is set, and get Herdr Core’s environment. Keep credentials out of commands: command text appears in supervisor logs and local history.
+- Jobs start in `$HOME` unless `cwd` or `serve --cwd` is set, and inherit Herdr Core’s environment. Keep credentials out of commands: command text appears in supervisor logs and local history.
 
 ## Runs and recovery
 
-- Different jobs may run concurrently. A job is skipped if its previous terminal is still live. Missed runs (for example while the machine is asleep or the scheduler is stopped) are skipped and not caught up when it wakes. If Core cannot be reached, dispatch pauses until it can inspect existing runs again.
+- Different jobs may run concurrently. A job is skipped if its previous terminal is still live (non-waiting commands like `wake --detach` or `send` without `--wait` exit immediately, so they do not block later ticks). Missed runs (for example while the machine is asleep or the scheduler is stopped) are skipped and not caught up when it wakes. If Core cannot be reached, dispatch pauses until it can inspect existing runs again.
 - State lives in `$XDG_STATE_HOME/herdr-cron` or `~/.local/state/herdr-cron`. Use `--state-dir` for an independent schedule and keep it pointed at the same Core session when restarting. `serve` holds an exclusive OS file lock on `serve.lock` in that directory. A second supervisor exits with an error. The OS releases the lock when the supervisor exits, even after a crash.
 - The supervisor records each launch before asking Core to start the job. On restart, it matches labelled terminals to the ledger. A launch that may have happened but cannot be confirmed is marked `unknown`, never reissued.
 - Supervisor logs go to stderr and prefix each line with a UTC timestamp, `herdr-cron`, and a level. Run messages show the command, scheduled time (UTC), terminal ID, and exit status. Job output stays in `history`. For manual `serve`, set `RUST_LOG` to change the default level (`info`).
