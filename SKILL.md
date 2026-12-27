@@ -14,6 +14,7 @@ window layout and spaces.
 herdr-cron status --json               # startup + runtime service state
 herdr-cron check --json --next 3       # crontab path, timezone, parsed jobs + next runs (UTC)
 herdr-cron history --json --per-job 5  # last 5 runs per job with output tails
+herdr-cron history prune --json        # prune old completed runs on demand
 herdr-cron events --json --once --timeout 30   # block until daemon/crontab/run changes
 herdr-cron doctor                      # read-only health check (config, [spaces], launchd, Core)
 ```

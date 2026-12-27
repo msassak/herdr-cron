@@ -1228,3 +1228,72 @@ fn skill_flag_prints_agent_manual_and_exits_zero() -> anyhow::Result<()> {
     assert!(manual.contains("--json"), "{manual}");
     Ok(())
 }
+
+#[test]
+fn history_prune_deletes_old_runs_in_plain_and_json_modes() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let state_dir = dir.path().join("state");
+    fs::create_dir_all(&state_dir)?;
+    let db = rusqlite::Connection::open(state_dir.join("runs.sqlite3"))?;
+    let now = chrono::Utc::now().timestamp();
+    db.execute_batch(
+        "CREATE TABLE runs (
+            job_id TEXT NOT NULL,
+            scheduled INTEGER NOT NULL,
+            command TEXT NOT NULL,
+            state TEXT NOT NULL,
+            terminal TEXT,
+            started INTEGER,
+            finished INTEGER,
+            exit_code INTEGER,
+            signal INTEGER,
+            output TEXT,
+            detail TEXT,
+            PRIMARY KEY (job_id, scheduled)
+        );",
+    )?;
+    for offset in [10, 20, 30, 40] {
+        db.execute(
+            "INSERT INTO runs VALUES ('job1', ?1, 'echo hi', 'succeeded', 't1', ?1, ?1, 0, NULL, 'hi\n', NULL)",
+            [now - offset],
+        )?;
+    }
+    drop(db);
+
+    let json_out = cli(dir.path())
+        .args([
+            "history",
+            "prune",
+            "--keep-per-job",
+            "2",
+            "--older-than",
+            "0",
+            "--json",
+            "--state-dir",
+        ])
+        .arg(&state_dir)
+        .output()?;
+    assert!(json_out.status.success(), "{json_out:?}");
+    assert!(json_out.stderr.is_empty(), "{json_out:?}");
+    let val: serde_json::Value = serde_json::from_slice(&json_out.stdout)?;
+    assert_eq!(val["deleted"], 2);
+    assert_eq!(val["keep_per_job"], 2);
+    assert_eq!(val["max_days"], 0);
+
+    let plain_out = cli(dir.path())
+        .args([
+            "history",
+            "prune",
+            "--keep-per-job",
+            "1",
+            "--older-than",
+            "0",
+            "--state-dir",
+        ])
+        .arg(&state_dir)
+        .output()?;
+    assert!(plain_out.status.success(), "{plain_out:?}");
+    let text = String::from_utf8(plain_out.stdout)?;
+    assert!(text.contains("Pruned 1 run(s)"), "{text}");
+    Ok(())
+}

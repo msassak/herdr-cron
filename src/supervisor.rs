@@ -26,6 +26,7 @@ const MINUTE: i64 = 60;
 const RECHECK: Duration = Duration::from_secs(10);
 const RECONNECT: Duration = Duration::from_secs(5);
 const SETTLE: Duration = Duration::from_millis(200);
+const PRUNE_INTERVAL: Duration = Duration::from_secs(24 * 3600);
 
 /// Crontab bytes; `None` when the file does not exist.
 type Contents = Option<Vec<u8>>;
@@ -408,6 +409,7 @@ pub fn serve(
     schedule: Schedule,
     source: &impl Source,
     zone: Tz,
+    retention: crate::config::HistoryRetention,
 ) -> Result<()> {
     let _lock = ledger::serve_lock(state_dir)?;
     let db = Ledger::open(state_dir)?;
@@ -444,8 +446,17 @@ pub fn serve(
 
     let mut events: Option<Events> = None;
     let mut retry_at = Instant::now();
+    let mut next_prune = Instant::now();
     let mut last_core_error = None;
     while !stopping.load(Ordering::Relaxed) {
+        if Instant::now() >= next_prune {
+            match db.prune(retention, Utc::now().timestamp()) {
+                Ok(0) => {}
+                Ok(n) => log::info!("pruned {n} old run(s) from history"),
+                Err(error) => log::warn!("prune history: {error:#}"),
+            }
+            next_prune = Instant::now() + PRUNE_INTERVAL;
+        }
         if events
             .as_ref()
             .is_some_and(|e| e.closed.load(Ordering::Acquire))

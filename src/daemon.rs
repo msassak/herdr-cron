@@ -470,7 +470,19 @@ fn define(spec: &AgentSpec) -> Result<Definition> {
 }
 
 fn expected_arguments(definition: &Definition) -> Vec<String> {
-    vec![definition.program.clone(), "serve".to_owned()]
+    vec![
+        definition.program.clone(),
+        "serve".to_owned(),
+        "--log-file".to_owned(),
+        definition.log.clone(),
+    ]
+}
+
+fn stderr_log_path(log: &str) -> String {
+    match log.strip_suffix(".log") {
+        Some(stem) => format!("{stem}.stderr.log"),
+        None => format!("{log}.stderr"),
+    }
 }
 
 fn plist_value(definition: &Definition) -> Value {
@@ -504,8 +516,9 @@ fn plist_value(definition: &Definition) -> Value {
     dict.insert("RunAtLoad".into(), true.into());
     dict.insert("KeepAlive".into(), Value::Dictionary(keep_alive));
     dict.insert("ThrottleInterval".into(), THROTTLE_SECONDS.into());
-    dict.insert("StandardOutPath".into(), definition.log.clone().into());
-    dict.insert("StandardErrorPath".into(), definition.log.clone().into());
+    let stderr_log = stderr_log_path(&definition.log);
+    dict.insert("StandardOutPath".into(), stderr_log.clone().into());
+    dict.insert("StandardErrorPath".into(), stderr_log.into());
     Value::Dictionary(dict)
 }
 
@@ -1490,13 +1503,24 @@ mod tests {
     }
 
     fn printed(plist: &Path, program: &Path, state: &str, tail: &str) -> Reply {
+        printed_with_log(plist, program, Path::new("/tmp/daemon.log"), state, tail)
+    }
+
+    fn printed_with_log(
+        plist: &Path,
+        program: &Path,
+        log: &Path,
+        state: &str,
+        tail: &str,
+    ) -> Reply {
         reply(
             0,
             &format!(
-                "{target} = {{\n\tactive count = 1\n\tpath = {}\n\ttype = LaunchAgent\n\tstate = {state}\n\n\tprogram = {prog}\n\targuments = {{\n\t\t{prog}\n\t\tserve\n\t}}\n\n\tenvironment = {{\n\t\tstate = bogus\n\t}}\n\n\tdomain = {dom} [100014]\n{tail}}}\n",
+                "{target} = {{\n\tactive count = 1\n\tpath = {}\n\ttype = LaunchAgent\n\tstate = {state}\n\n\tprogram = {prog}\n\targuments = {{\n\t\t{prog}\n\t\tserve\n\t\t--log-file\n\t\t{log}\n\t}}\n\n\tenvironment = {{\n\t\tstate = bogus\n\t}}\n\n\tdomain = {dom} [100014]\n{tail}}}\n",
                 plist.display(),
                 target = target(uid()),
                 prog = program.display(),
+                log = log.display(),
                 dom = domain(uid()),
             ),
             "",
@@ -1548,7 +1572,13 @@ mod tests {
         }
 
         fn print(&self, state: &str, tail: &str) -> Reply {
-            printed(&self.plist(), &self.spec.program, state, tail)
+            printed_with_log(
+                &self.plist(),
+                &self.spec.program,
+                &self.spec.log_path(),
+                state,
+                tail,
+            )
         }
 
         fn install(&self, steps: Vec<(String, Reply)>) -> Result<bool> {
@@ -1588,17 +1618,18 @@ mod tests {
         let value = Value::from_reader(Cursor::new(&bytes)).unwrap();
         let dict = value.as_dictionary().unwrap();
         assert_eq!(dict.get("Label").and_then(Value::as_string), Some(LABEL));
+        let log = env.spec.log_path().to_str().unwrap().to_owned();
         assert_eq!(
             describe(dict.get("ProgramArguments")),
-            format!("{} serve", env.spec.program.display())
+            format!("{} serve --log-file {log}", env.spec.program.display())
         );
         assert_eq!(describe(dict.get("LimitLoadToSessionType")), "Aqua");
         assert_eq!(dict.get("RunAtLoad"), Some(&Value::Boolean(true)));
         assert_eq!(describe(dict.get("KeepAlive")), "{SuccessfulExit=false}");
         assert_eq!(describe(dict.get("ThrottleInterval")), "10");
-        let log = env.spec.log_path().to_str().unwrap().to_owned();
-        assert_eq!(describe(dict.get("StandardErrorPath")), log);
-        assert_eq!(describe(dict.get("StandardOutPath")), log);
+        let stderr_log = stderr_log_path(&log);
+        assert_eq!(describe(dict.get("StandardErrorPath")), stderr_log);
+        assert_eq!(describe(dict.get("StandardOutPath")), stderr_log);
         assert_eq!(
             describe(dict.get("EnvironmentVariables")),
             "{HC_SESSION=secret-session, PATH=/usr/bin:/bin}"
@@ -1716,7 +1747,10 @@ mod tests {
         assert!(diffs.contains("environment variable HC_SESSION has a different value"));
         assert!(diffs.contains("environment variable HC_SOCKET is missing"));
         assert!(diffs.contains("environment variable PATH is no longer set"));
-        assert!(diffs.contains("expected \"/opt/herdr-cron serve\""));
+        assert!(diffs.contains(&format!(
+            "expected \"/opt/herdr-cron serve --log-file {}\"",
+            spec.log_path().display()
+        )));
         assert!(!diffs.contains("secret"), "{diffs}");
     }
 

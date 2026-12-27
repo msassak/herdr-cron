@@ -134,6 +134,22 @@ pub struct HistoryReport {
 }
 
 #[derive(Debug, Serialize)]
+pub struct PruneReport {
+    pub deleted: usize,
+    pub keep_per_job: u32,
+    pub max_days: u32,
+}
+
+impl PruneReport {
+    pub fn render_human(&self) -> String {
+        format!(
+            "Pruned {} run(s) (keep_per_job={}, max_days={}).\n",
+            self.deleted, self.keep_per_job, self.max_days
+        )
+    }
+}
+
+#[derive(Debug, Serialize)]
 pub struct HistoryRun {
     pub job: String,
     pub scheduled: String,
