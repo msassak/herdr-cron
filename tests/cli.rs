@@ -1044,9 +1044,9 @@ fn assert_same_object_keys(label: &str, expected: &serde_json::Value, actual: &s
 }
 
 #[test]
-#[ignore = "requires installed hc and running Herdr.app"]
-fn fixtures_match_live_hc_schema_and_herdr_app() -> anyhow::Result<()> {
-    // 1. Verify `hc schema` still defines every field our wire types depend on.
+#[ignore = "requires installed hc"]
+fn hc_schema_matches_wire_types() -> anyhow::Result<()> {
+    // Verify `hc schema` still defines every field our wire types depend on.
     let schema_out = Command::new("hc").arg("schema").output()?;
     assert!(
         schema_out.status.success(),
@@ -1087,8 +1087,14 @@ fn fixtures_match_live_hc_schema_and_herdr_app() -> anyhow::Result<()> {
             );
         }
     }
+    Ok(())
+}
 
-    // 2. Verify `herdr-app ls` (must be running; fails if not) matches `herdr-app-ls.json` key shape.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires running Herdr.app"]
+fn herdr_app_ls_matches_fixture() -> anyhow::Result<()> {
+    // Verify `herdr-app ls` (must be running; fails if not) matches `herdr-app-ls.json` key shape.
     let app_out = Command::new("herdr-app").arg("ls").output()?;
     assert!(
         app_out.status.success(),
