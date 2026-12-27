@@ -207,7 +207,7 @@ fn gather(settings: &Settings, program: &Path) -> Inputs {
         hc,
         service_env,
         program: program.to_path_buf(),
-        plist: daemon::plist_path(&settings.home),
+        plist: daemon::service_path(&settings.home),
         log: daemon::log_path(&settings.home),
     }
 }
@@ -542,38 +542,50 @@ fn service_env(
 
 // ---------- Next login / Right now ----------
 
-fn startup_finding(startup: Startup, plist: &Path) -> Finding {
+fn startup_finding(startup: Startup, service_file: &Path) -> Finding {
     let s = Section::NextLogin;
+    let kind = if cfg!(target_os = "macos") {
+        "LaunchAgent"
+    } else {
+        "systemd user unit"
+    };
+    let manager = if cfg!(target_os = "macos") {
+        "launchd"
+    } else {
+        "systemd"
+    };
     match startup {
-        Startup::Enabled => ok(
-            s,
-            "LaunchAgent installed and enabled; starts at desktop login",
-        ),
+        Startup::Enabled => ok(s, format!("{kind} installed and enabled; starts at login")),
         Startup::Missing => error(
             s,
-            "LaunchAgent not installed; scheduler will not start at login",
+            format!("{kind} not installed; scheduler will not start at login"),
             "run `herdr-cron daemon install`",
         ),
         Startup::Disabled => error(
             s,
-            "LaunchAgent installed but disabled in launchd; will not start at login",
+            format!("{kind} installed but disabled in {manager}; will not start at login"),
             "run `herdr-cron daemon install` to re-enable it",
         ),
         Startup::Unverifiable => error(
             s,
-            "could not verify the launchd enable state for the desktop session",
-            "rerun `herdr-cron doctor` from a terminal in your desktop login (not SSH)",
+            format!("could not verify the {manager} enable state"),
+            "rerun `herdr-cron doctor` from your login session",
         ),
         Startup::Invalid => error(
             s,
             format!(
                 "{} does not match this configuration or is not managed by herdr-cron",
-                plist.display()
+                service_file.display()
             ),
             format!(
                 "run `herdr-cron daemon install`; if {} belongs to another program, move it first",
-                plist.display()
+                service_file.display()
             ),
+        ),
+        Startup::Unmanaged => warning(
+            s,
+            "no supported user service manager detected (run `herdr-cron serve` manually)",
+            "use a systemd user session or start `herdr-cron serve` inside `hc`",
         ),
     }
 }
@@ -606,8 +618,26 @@ fn runtime_finding(runtime: Runtime, startup: Startup, log: &Path) -> Finding {
         Runtime::Unverifiable => warning(
             s,
             "could not determine whether the scheduler is running",
-            "rerun `herdr-cron doctor` from a terminal in your desktop login",
+            "rerun `herdr-cron doctor` from your login session",
         ),
+        Runtime::Unmanaged => ok(s, "scheduler not managed by a login service"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linger_finding(linger: Option<bool>) -> Option<Finding> {
+    let user = std::env::var("USER").unwrap_or_else(|_| "$USER".to_owned());
+    match linger {
+        Some(true) => Some(ok(
+            Section::NextLogin,
+            "systemd lingering is enabled; scheduler keeps running after logout",
+        )),
+        Some(false) => Some(warning(
+            Section::NextLogin,
+            "systemd lingering is disabled; scheduler stops when you log out",
+            format!("run `sudo loginctl enable-linger {user}`"),
+        )),
+        None => None,
     }
 }
 
@@ -898,6 +928,10 @@ fn diagnose_with_spaces(
     };
     let inspection = inspect(&spec);
     findings.push(startup_finding(inspection.startup, &inputs.plist));
+    #[cfg(target_os = "linux")]
+    if inspection.startup != Startup::Unmanaged {
+        findings.extend(linger_finding(daemon::linux::probe_linger()));
+    }
     findings.extend(
         inspection
             .startup_detail
@@ -1279,7 +1313,10 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let with = |path: &Path| BTreeMap::from([(CORE_SOCKET_VAR.into(), path.into())]);
         assert!(matches!(
-            probe_core(&BTreeMap::new()),
+            probe_core(&BTreeMap::from([(
+                CORE_SOCKET_VAR.into(),
+                "relative.sock".into()
+            )])),
             CoreProbe::Unavailable(_)
         ));
         let sock = tmp.path().join("c.sock");

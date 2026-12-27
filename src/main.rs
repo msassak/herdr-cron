@@ -1,8 +1,6 @@
 mod agent;
 mod config;
-#[cfg(target_os = "macos")]
 mod daemon;
-#[cfg(target_os = "macos")]
 mod doctor;
 mod events;
 mod hc;
@@ -13,9 +11,7 @@ mod schedule;
 mod space;
 mod supervisor;
 
-#[cfg(target_os = "macos")]
-use anyhow::ensure;
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use clap::{CommandFactory as _, Parser, Subcommand};
@@ -169,10 +165,8 @@ enum Command {
         text: String,
     },
     /// Check the schedule, login setup, and current service state without changing them.
-    #[cfg(target_os = "macos")]
     Doctor,
-    /// Manage the macOS per-user login service.
-    #[cfg(target_os = "macos")]
+    /// Manage the per-user login service (LaunchAgent on macOS, systemd --user on Linux).
     Daemon {
         #[command(subcommand)]
         action: DaemonAction,
@@ -195,16 +189,15 @@ enum HistoryAction {
     },
 }
 
-#[cfg(target_os = "macos")]
 #[derive(Subcommand)]
 enum DaemonAction {
-    /// Install and start the LaunchAgent. At later logins, launchd starts it.
+    /// Install and start the login service.
     Install,
     /// Restart the scheduler, or start it if stopped, so it rereads config.toml and the crontab.
     Restart,
-    /// Stop the running scheduler until restart, install, or the next desktop login.
+    /// Stop the running scheduler until restart, install, or the next login.
     Stop,
-    /// Remove the LaunchAgent, keeping config, logs, and history.
+    /// Remove the login service, keeping config, logs, and history.
     Uninstall,
 }
 
@@ -237,13 +230,11 @@ impl Command {
     }
 }
 
-#[cfg(target_os = "macos")]
 fn login_settings(state_dir: Option<PathBuf>, timezone: Option<Tz>) -> Result<config::Settings> {
     no_login_overrides(state_dir, timezone)?;
     config::Settings::load(config::Overrides::default())
 }
 
-#[cfg(target_os = "macos")]
 fn no_login_overrides(state_dir: Option<PathBuf>, timezone: Option<Tz>) -> Result<()> {
     ensure!(
         state_dir.is_none() && timezone.is_none(),
@@ -252,7 +243,6 @@ fn no_login_overrides(state_dir: Option<PathBuf>, timezone: Option<Tz>) -> Resul
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
 fn login_home() -> Result<PathBuf> {
     std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -347,7 +337,6 @@ fn print_history(runs: Vec<ledger::Run>) {
 
 struct ServiceContext {
     settings: config::Settings,
-    #[cfg(target_os = "macos")]
     spec: daemon::AgentSpec,
 }
 
@@ -355,15 +344,7 @@ fn load_service_context(
     state_dir: Option<PathBuf>,
     timezone: Option<Tz>,
 ) -> Result<ServiceContext, CliError> {
-    #[cfg(target_os = "macos")]
     let settings = login_settings(state_dir, timezone).with_kind(ErrorKind::Config)?;
-    #[cfg(not(target_os = "macos"))]
-    let settings = config::Settings::load(config::Overrides {
-        state_dir,
-        timezone,
-        ..Default::default()
-    })
-    .with_kind(ErrorKind::Config)?;
 
     if !settings
         .config_path
@@ -377,24 +358,17 @@ fn load_service_context(
         ));
     }
 
-    #[cfg(target_os = "macos")]
-    let spec = {
-        let hc = settings.hc_executable().with_kind(ErrorKind::Config)?;
-        let program = std::env::current_exe()
-            .context("locate herdr-cron executable")
-            .with_kind(ErrorKind::Config)?;
-        daemon::AgentSpec {
-            home: settings.home.clone(),
-            program,
-            environment: settings.service_env(&hc),
-        }
+    let hc = settings.hc_executable().with_kind(ErrorKind::Config)?;
+    let program = std::env::current_exe()
+        .context("locate herdr-cron executable")
+        .with_kind(ErrorKind::Config)?;
+    let spec = daemon::AgentSpec {
+        home: settings.home.clone(),
+        program,
+        environment: settings.service_env(&hc),
     };
 
-    Ok(ServiceContext {
-        settings,
-        #[cfg(target_os = "macos")]
-        spec,
-    })
+    Ok(ServiceContext { settings, spec })
 }
 
 fn inspect_status(
@@ -402,16 +376,8 @@ fn inspect_status(
     timezone: Option<Tz>,
 ) -> Result<output::StatusReport, CliError> {
     let ctx = load_service_context(state_dir, timezone)?;
-    #[cfg(target_os = "macos")]
-    {
-        let _ = ctx.settings;
-        Ok(output::StatusReport::from(daemon::inspect(&ctx.spec)))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = ctx.settings;
-        Ok(output::StatusReport::unmanaged())
-    }
+    let _ = ctx.settings;
+    Ok(output::StatusReport::from(daemon::inspect(&ctx.spec)))
 }
 
 fn run(cli: Cli, command: Command) -> Result<(), CliError> {
@@ -421,11 +387,7 @@ fn run(cli: Cli, command: Command) -> Result<(), CliError> {
                 println!("Created {}", config.display());
                 println!("Created {}", crontab.display());
                 println!("Next: preview the schedule with `herdr-cron check`.");
-                if cfg!(target_os = "macos") {
-                    println!("Then start it at login with `herdr-cron daemon install`.");
-                } else {
-                    println!("Then run it with `herdr-cron serve`.");
-                }
+                println!("Then start it at login with `herdr-cron daemon install`.");
             }
             config::Init::Existing(path) => {
                 println!("{} already exists. No files changed.", path.display());
@@ -602,13 +564,7 @@ fn run(cli: Cli, command: Command) -> Result<(), CliError> {
                 timeout: timeout.map(std::time::Duration::from_secs),
                 interval: events::DEFAULT_POLL_INTERVAL,
             };
-            events::watch(
-                &ctx.settings,
-                #[cfg(target_os = "macos")]
-                &ctx.spec,
-                options,
-                json,
-            )?;
+            events::watch(&ctx.settings, &ctx.spec, options, json)?;
         }
         Command::Fresh {
             template,
@@ -738,7 +694,6 @@ fn run(cli: Cli, command: Command) -> Result<(), CliError> {
                 print!("{}", report.render_human());
             }
         }
-        #[cfg(target_os = "macos")]
         Command::Doctor => {
             let settings = login_settings(cli.state_dir, cli.timezone)?;
             doctor::run(
@@ -746,7 +701,6 @@ fn run(cli: Cli, command: Command) -> Result<(), CliError> {
                 &std::env::current_exe().context("locate herdr-cron executable")?,
             )?;
         }
-        #[cfg(target_os = "macos")]
         Command::Daemon {
             action: DaemonAction::Install,
         } => {
@@ -754,18 +708,20 @@ fn run(cli: Cli, command: Command) -> Result<(), CliError> {
             let program = std::env::current_exe().context("locate herdr-cron executable")?;
             let spec = doctor::preflight(&settings, &program)?;
             let loaded = daemon::install(&spec)?;
+            let service = if cfg!(target_os = "macos") {
+                "LaunchAgent"
+            } else {
+                "systemd user service"
+            };
             if loaded {
-                println!("LaunchAgent loaded. The scheduler is running.");
+                println!("{service} loaded. The scheduler is running.");
                 println!("Next: check it with `herdr-cron doctor`.");
             } else {
-                println!("LaunchAgent installed for the next desktop login.");
-                println!(
-                    "Next: after you log in at the desktop, check it with `herdr-cron doctor`."
-                );
+                println!("{service} installed for the next login.");
+                println!("Next: after you log in, check it with `herdr-cron doctor`.");
             }
             println!("Daemon log: {}", spec.log_path().display());
         }
-        #[cfg(target_os = "macos")]
         Command::Daemon {
             action: DaemonAction::Restart,
         } => {
@@ -780,7 +736,6 @@ fn run(cli: Cli, command: Command) -> Result<(), CliError> {
                 println!("Scheduler started with the current crontab.");
             }
         }
-        #[cfg(target_os = "macos")]
         Command::Daemon {
             action: DaemonAction::Stop,
         } => {
@@ -790,7 +745,7 @@ fn run(cli: Cli, command: Command) -> Result<(), CliError> {
                 daemon::Stop::Stopped => {
                     println!("Scheduler stopped. Jobs already running continue.");
                     println!(
-                        "It starts again with `herdr-cron daemon restart` or at the next desktop login."
+                        "It starts again with `herdr-cron daemon restart` or at the next login."
                     );
                 }
                 daemon::Stop::NotRunning(why) => {
@@ -798,16 +753,20 @@ fn run(cli: Cli, command: Command) -> Result<(), CliError> {
                 }
             }
         }
-        #[cfg(target_os = "macos")]
         Command::Daemon {
             action: DaemonAction::Uninstall,
         } => {
             // Uninstall must work even with a broken or missing config.
             no_login_overrides(cli.state_dir, cli.timezone)?;
-            if daemon::uninstall(&login_home()?)? {
-                println!("LaunchAgent removed. Config, logs, and history kept.");
+            let service = if cfg!(target_os = "macos") {
+                "LaunchAgent"
             } else {
-                println!("No herdr-cron LaunchAgent installed.");
+                "systemd user service"
+            };
+            if daemon::uninstall(&login_home()?)? {
+                println!("{service} removed. Config, logs, and history kept.");
+            } else {
+                println!("No herdr-cron {service} installed.");
             }
         }
     }
@@ -827,7 +786,6 @@ fn main() -> ExitCode {
     };
     let is_serve = matches!(command, Command::Serve { .. });
     let is_json = command.is_json();
-    #[cfg(target_os = "macos")]
     let is_doctor = matches!(command, Command::Doctor);
     match run(cli, command) {
         Ok(()) => ExitCode::SUCCESS,
@@ -841,7 +799,6 @@ fn main() -> ExitCode {
         }
         Err(error) => {
             let diagnostic = format!("herdr-cron: {:#}", error.source);
-            #[cfg(target_os = "macos")]
             let diagnostic = if is_doctor {
                 doctor::style_error(&diagnostic)
             } else {

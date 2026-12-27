@@ -174,9 +174,23 @@ Run `daemon restart` to pick up changes to `config.toml`. It checks the crontab 
 
 ## Linux
 
-herdr-cron should work on Linux, but it hasn't been tested extensively and there may be bugs. First-class Linux support is on the roadmap.
+On Linux with `systemd --user`, `herdr-cron` supports the same login service workflow as macOS:
 
-On Linux, there is no login service. Install and create a schedule as above, then run the scheduler yourself. To be able to attach to it, start it in an `hc` terminal:
+```sh
+herdr-cron daemon install     # writes ~/.config/systemd/user/herdr-cron.service and starts it
+herdr-cron doctor             # checks config, systemd unit, lingering, and Core
+herdr-cron daemon stop        # stop scheduling; jobs already running continue
+herdr-cron daemon restart     # start/restart with current config.toml and crontab
+herdr-cron daemon uninstall   # disable and remove the managed systemd unit
+```
+
+Daemon logs on Linux rotate at `~/.local/state/herdr-cron/daemon.log` (or `$XDG_STATE_HOME/herdr-cron/daemon.log`). To keep jobs running after you log out, enable systemd lingering once:
+
+```sh
+sudo loginctl enable-linger "$USER"
+```
+
+Without `systemd --user` (for example in a container), run `serve` manually inside an `hc` terminal:
 
 ```sh
 hc run --bg --no-parent --name herdr-cron -- herdr-cron serve
@@ -184,7 +198,7 @@ hc run --bg --no-parent --name herdr-cron -- herdr-cron serve
 
 `serve` stays in the foreground and reloads the crontab when it changes. Restart it to apply `config.toml` changes. Jobs already started survive a supervisor exit. `hc --keep` does not rerun programs. Both `check` and `serve` also accept an explicit crontab path.
 
-On macOS, use manual `serve` only for testing, and stop the LaunchAgent first with `herdr-cron daemon uninstall`. Only one scheduler can use a state directory at a time.
+Only one scheduler can use a state directory at a time; stop the login service before running manual `serve` against the same state directory.
 
 ## Herdr app mod
 

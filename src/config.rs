@@ -38,7 +38,6 @@ crontab = "crontab"
 "#;
 const STARTER_CRONTAB: &str = "*/5 * * * * echo \"Hello world\"\n";
 /// launchd's own default `PATH`; the service gets this plus the `hc` directory.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const BASE_PATH: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
 /// hc 0.1.22 locates its Core under these; the service must see the same ones
 /// to reach the same Core.
@@ -116,7 +115,6 @@ impl FreshMode {
 /// Effective settings. All paths are absolute; none are checked for existence.
 #[derive(Clone, Debug)]
 pub struct Settings {
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub home: PathBuf,
     pub config_path: PathBuf,
     pub crontab: PathBuf,
@@ -135,11 +133,9 @@ pub struct Settings {
     pub log_file: Option<PathBuf>,
     /// Rotation limits for `log_file`.
     pub log_rotation: LogRotation,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     timezone_source: Source,
     hc: Program,
     search_path: Option<OsString>,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     xdg: BTreeMap<String, OsString>,
 }
 
@@ -286,7 +282,6 @@ impl Settings {
 
     /// The whole environment for the login service. Nothing else from the
     /// installing shell is passed on.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn service_env(&self, hc: &Path) -> BTreeMap<String, OsString> {
         let mut vars: BTreeMap<String, OsString> = self.xdg.clone();
         vars.extend(self.core_env.clone());
@@ -722,7 +717,6 @@ fn search(name: &OsStr, path_var: Option<&OsStr>) -> Option<PathBuf> {
 }
 
 /// `hc`'s directory, then launchd's default `PATH`.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn service_path(hc: &Path) -> OsString {
     let hc_dir = hc.parent().filter(|dir| dir.is_absolute());
     let base = BASE_PATH.iter().map(PathBuf::from);

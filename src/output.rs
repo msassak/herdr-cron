@@ -1,8 +1,6 @@
 //! Structured JSON and human-readable CLI reports.
 
-#[cfg(target_os = "macos")]
-use crate::daemon;
-use crate::{ledger, schedule};
+use crate::{daemon, ledger, schedule};
 use chrono::{DateTime, SecondsFormat, Utc};
 use chrono_tz::Tz;
 use serde::Serialize;
@@ -192,7 +190,6 @@ impl From<ledger::Run> for HistoryRun {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub enum StatusStartup {
     Missing,
     Disabled,
@@ -217,7 +214,6 @@ impl StatusStartup {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub enum StatusRuntime {
     Running,
     Stopped,
@@ -240,7 +236,6 @@ impl StatusRuntime {
     }
 }
 
-#[cfg(target_os = "macos")]
 impl From<daemon::Startup> for StatusStartup {
     fn from(value: daemon::Startup) -> Self {
         match value {
@@ -249,11 +244,11 @@ impl From<daemon::Startup> for StatusStartup {
             daemon::Startup::Enabled => Self::Enabled,
             daemon::Startup::Unverifiable => Self::Unverifiable,
             daemon::Startup::Invalid => Self::Invalid,
+            daemon::Startup::Unmanaged => Self::Unmanaged,
         }
     }
 }
 
-#[cfg(target_os = "macos")]
 impl From<daemon::Runtime> for StatusRuntime {
     fn from(value: daemon::Runtime) -> Self {
         match value {
@@ -262,6 +257,7 @@ impl From<daemon::Runtime> for StatusRuntime {
             daemon::Runtime::Failed => Self::Failed,
             daemon::Runtime::NoGui => Self::NoGui,
             daemon::Runtime::Unverifiable => Self::Unverifiable,
+            daemon::Runtime::Unmanaged => Self::Unmanaged,
         }
     }
 }
@@ -274,7 +270,7 @@ pub struct StatusReport {
 }
 
 impl StatusReport {
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[cfg(test)]
     pub fn unmanaged() -> Self {
         Self {
             startup: StatusStartup::Unmanaged,
@@ -297,7 +293,6 @@ impl StatusReport {
     }
 }
 
-#[cfg(target_os = "macos")]
 impl From<daemon::Inspection> for StatusReport {
     fn from(inspection: daemon::Inspection) -> Self {
         let detail = inspection
@@ -462,7 +457,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn status_report_maps_daemon_inspection_and_merges_detail() {
         let inspection = daemon::Inspection {

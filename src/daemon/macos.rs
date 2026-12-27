@@ -6,13 +6,12 @@
 //! removed. `launchctl` text is not a stable interface: parsing returns `None`/`Unknown` instead
 //! of guessing, and callers report those cases as unverifiable.
 
+use super::{AgentSpec, Inspection, Runtime, Startup, Stop, build_output_dir, login_uid};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use plist::{Dictionary, Value};
-use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    ffi::OsString,
+    collections::BTreeSet,
     fs::{self, DirBuilder, OpenOptions},
     io::{self, Cursor, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -34,25 +33,6 @@ const LOG_FILE_MODE: u32 = 0o600;
 /// Polls of launchd while waiting for a bootout or a start to settle.
 const SETTLE_POLLS: u32 = 20;
 const SETTLE_PAUSE: Duration = Duration::from_millis(250);
-/// First line of a cache directory tag, which Cargo writes into its build output directory.
-const CACHEDIR_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AgentSpec {
-    pub home: PathBuf,
-    pub program: PathBuf,
-    pub environment: BTreeMap<String, OsString>,
-}
-
-impl AgentSpec {
-    pub fn plist_path(&self) -> PathBuf {
-        plist_path(&self.home)
-    }
-
-    pub fn log_path(&self) -> PathBuf {
-        log_path(&self.home)
-    }
-}
 
 pub fn plist_path(home: &Path) -> PathBuf {
     home.join("Library/LaunchAgents")
@@ -61,44 +41,6 @@ pub fn plist_path(home: &Path) -> PathBuf {
 
 pub fn log_path(home: &Path) -> PathBuf {
     home.join("Library/Logs/herdr-cron/daemon.log")
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Inspection {
-    pub startup: Startup,
-    pub runtime: Runtime,
-    pub startup_detail: Vec<String>,
-    pub runtime_detail: Vec<String>,
-}
-
-/// Whether the agent will start at the next desktop login.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Startup {
-    /// No plist.
-    Missing,
-    /// Valid plist, but a persistent launchd override disables it.
-    Disabled,
-    /// Valid plist and no disabling override.
-    Enabled,
-    /// Valid plist (or unusable expected settings), but launchd could not confirm the override state.
-    Unverifiable,
-    /// Plist is foreign, edited, stale, unsafe, or names a missing program.
-    Invalid,
-}
-
-/// What launchd reports right now in the GUI domain.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Runtime {
-    Running,
-    /// Not loaded, never exited, or last exited successfully.
-    Stopped,
-    /// Last exit was nonzero or by signal.
-    Failed,
-    /// The user has no desktop (Aqua) session, so no agent is expected to run.
-    NoGui,
-    Unverifiable,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -119,37 +61,12 @@ pub fn restart(home: &Path) -> Result<bool> {
     restart_with(&System, login_uid()?, home)
 }
 
-/// Outcome of `stop`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Stop {
-    Stopped,
-    /// Nothing was running; the reason says why.
-    NotRunning(String),
-}
-
 /// Asks the running scheduler to exit cleanly (SIGTERM) and waits until it has. The plist and
 /// launchd's enable/disable state are unchanged, so the agent stays loaded and starts again on
 /// `restart`, `install`, or the next desktop login. Never touches a service herdr-cron does not
 /// manage.
 pub fn stop(home: &Path) -> Result<Stop> {
     stop_with(&System, login_uid()?, home)
-}
-
-/// The build output directory (such as Cargo's `target/`) that holds `program`, if any. A rebuild
-/// or `cargo clean` can replace or delete files there, so the agent must not run from it.
-pub fn build_output_dir(program: &Path) -> Option<PathBuf> {
-    let tagged = |dir: &Path| {
-        fs::read(dir.join("CACHEDIR.TAG")).is_ok_and(|tag| tag.starts_with(CACHEDIR_SIGNATURE))
-    };
-    [Some(program.to_path_buf()), program.canonicalize().ok()]
-        .into_iter()
-        .flatten()
-        .find_map(|path| {
-            path.ancestors()
-                .skip(1)
-                .find(|dir| tagged(dir))
-                .map(Path::to_path_buf)
-        })
 }
 
 /// Stops (bootout) and removes the managed agent. Returns false when there was nothing to remove.
@@ -169,19 +86,6 @@ pub fn inspect(spec: &AgentSpec) -> Inspection {
             runtime_detail: vec![],
         },
     }
-}
-
-fn login_uid() -> Result<u32> {
-    let (real, effective) = (nix::unistd::getuid(), nix::unistd::geteuid());
-    ensure!(
-        !effective.is_root() && !real.is_root(),
-        "run as your login user, not root or sudo; the agent belongs to your desktop session"
-    );
-    ensure!(
-        real == effective,
-        "real and effective user differ; run as your login user"
-    );
-    Ok(effective.as_raw())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1185,7 +1089,7 @@ fn stop_with(launchd: &impl Launchd, uid: u32, home: &Path) -> Result<Stop> {
             log.display()
         ),
         (Runtime::Failed, detail) => return Ok(Stop::NotRunning(detail.join("; "))),
-        (Runtime::NoGui | Runtime::Unverifiable, detail) => bail!(
+        (Runtime::NoGui | Runtime::Unverifiable | Runtime::Unmanaged, detail) => bail!(
             "cannot tell whether {} is running ({}); nothing was stopped",
             target(uid),
             detail.join("; ")
@@ -1426,7 +1330,11 @@ fn current_of(launchd: &impl Launchd, uid: u32, spec: &AgentSpec) -> (Runtime, V
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::RefCell, collections::VecDeque};
+    use std::{
+        cell::RefCell,
+        collections::{BTreeMap, VecDeque},
+        ffi::OsString,
+    };
 
     fn uid() -> u32 {
         nix::unistd::getuid().as_raw()
