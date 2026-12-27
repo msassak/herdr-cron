@@ -151,7 +151,8 @@ impl Ledger {
         let db = Connection::open(&path)?;
         db.busy_timeout(Duration::from_secs(5))?;
         db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            "PRAGMA auto_vacuum = INCREMENTAL;
+             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS runs (
                  job_id TEXT NOT NULL,
                  scheduled INTEGER NOT NULL,
@@ -314,6 +315,41 @@ impl Ledger {
         )?;
         Ok(())
     }
+
+    /// Removes completed runs older than `max_days` and/or beyond `keep_per_job` per job.
+    /// Active (`launching`, `running`) runs are never deleted.
+    pub fn prune(&self, policy: crate::config::HistoryRetention, now: i64) -> Result<usize> {
+        let mut deleted = 0usize;
+        if policy.max_days > 0 {
+            let cutoff = now.saturating_sub(i64::from(policy.max_days) * 86_400);
+            deleted += self.0.execute(
+                "DELETE FROM runs
+                 WHERE state NOT IN ('launching', 'running')
+                   AND scheduled < ?1",
+                params![cutoff],
+            )?;
+        }
+        if policy.keep_per_job > 0 {
+            deleted += self.0.execute(
+                "DELETE FROM runs
+                 WHERE state NOT IN ('launching', 'running')
+                   AND (job_id, scheduled) IN (
+                     SELECT job_id, scheduled FROM (
+                       SELECT job_id, scheduled,
+                              ROW_NUMBER() OVER (PARTITION BY job_id ORDER BY scheduled DESC) AS rn
+                       FROM runs
+                       WHERE state NOT IN ('launching', 'running')
+                     )
+                     WHERE rn > ?1
+                   )",
+                params![policy.keep_per_job],
+            )?;
+        }
+        if deleted > 0 {
+            let _ = self.0.execute_batch("PRAGMA incremental_vacuum;");
+        }
+        Ok(deleted)
+    }
 }
 
 #[cfg(test)]
@@ -413,6 +449,100 @@ mod tests {
             .collect();
         assert_eq!(fast, vec![400, 300]);
         assert_eq!(slow, vec![30, 20]);
+        Ok(())
+    }
+
+    #[test]
+    fn prune_enforces_age_and_per_job_caps_while_keeping_active_runs() -> Result<()> {
+        use crate::config::HistoryRetention;
+
+        let dir = tempfile::tempdir()?;
+        let db = Ledger::open(dir.path())?;
+        let day = 86_400;
+        let now = 100 * day;
+
+        for (ts, active) in [
+            (50 * day, false),
+            (95 * day, false),
+            (96 * day, false),
+            (97 * day, false),
+            (10 * day, true),
+        ] {
+            let k = Key {
+                job: "jobA".into(),
+                scheduled: ts,
+            };
+            assert!(db.claim(&k, "echo a", ts, false)?);
+            if active {
+                db.running(&k, "t-live")?;
+            } else {
+                db.collect(
+                    &k,
+                    Completion {
+                        state: State::Succeeded,
+                        terminal: "t1",
+                        finished: ts + 1,
+                        exit_code: Some(0),
+                        signal: None,
+                        output: "ok",
+                        detail: None,
+                    },
+                )?;
+            }
+        }
+        let kb = Key {
+            job: "jobB".into(),
+            scheduled: 98 * day,
+        };
+        assert!(db.claim(&kb, "echo b", 98 * day, false)?);
+        db.collect(
+            &kb,
+            Completion {
+                state: State::Succeeded,
+                terminal: "t2",
+                finished: 98 * day + 1,
+                exit_code: Some(0),
+                signal: None,
+                output: "ok",
+                detail: None,
+            },
+        )?;
+
+        assert_eq!(
+            db.prune(
+                HistoryRetention {
+                    keep_per_job: 0,
+                    max_days: 0,
+                },
+                now,
+            )?,
+            0
+        );
+
+        let deleted = db.prune(
+            HistoryRetention {
+                keep_per_job: 2,
+                max_days: 30,
+            },
+            now,
+        )?;
+        assert_eq!(deleted, 2);
+
+        let remaining = db.recent(20)?;
+        let a_times: Vec<_> = remaining
+            .iter()
+            .filter(|r| r.key.job == "jobA")
+            .map(|r| (r.key.scheduled, r.state))
+            .collect();
+        assert_eq!(
+            a_times,
+            vec![
+                (97 * day, State::Succeeded),
+                (96 * day, State::Succeeded),
+                (10 * day, State::Running),
+            ]
+        );
+        assert_eq!(remaining.iter().filter(|r| r.key.job == "jobB").count(), 1);
         Ok(())
     }
 

@@ -67,6 +67,9 @@ enum Command {
         /// Working directory of jobs (default: your home directory).
         #[arg(long)]
         cwd: Option<PathBuf>,
+        /// Write rotating logs to this file instead of stderr.
+        #[arg(long)]
+        log_file: Option<PathBuf>,
     },
     /// Show recent runs, including their output tails.
     History {
@@ -78,6 +81,8 @@ enum Command {
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
+        #[command(subcommand)]
+        action: Option<HistoryAction>,
     },
     /// Show the current scheduler service status without changing anything.
     Status {
@@ -172,6 +177,22 @@ enum Command {
     },
 }
 
+#[derive(Subcommand)]
+enum HistoryAction {
+    /// Remove old completed runs from the history database.
+    Prune {
+        /// Max completed runs to keep per job (0 = unlimited; defaults to config.toml).
+        #[arg(long)]
+        keep_per_job: Option<u32>,
+        /// Delete completed runs older than this many days (0 = unlimited; defaults to config.toml).
+        #[arg(long)]
+        older_than: Option<u32>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 #[cfg(target_os = "macos")]
 #[derive(Subcommand)]
 enum DaemonAction {
@@ -202,6 +223,10 @@ impl Command {
             self,
             Self::Check { json: true, .. }
                 | Self::History { json: true, .. }
+                | Self::History {
+                    action: Some(HistoryAction::Prune { json: true, .. }),
+                    ..
+                }
                 | Self::Status { json: true }
                 | Self::Events { json: true, .. }
                 | Self::Fresh { json: true, .. }
@@ -435,13 +460,34 @@ fn run(cli: Cli, command: Command) -> Result<(), CliError> {
                 print_check(&jobs, settings.timezone, next, now);
             }
         }
-        Command::Serve { crontab, cwd } => {
-            let settings = config::Settings::load(config::Overrides {
+        Command::Serve {
+            crontab,
+            cwd,
+            log_file,
+        } => {
+            let settings = match config::Settings::load(config::Overrides {
                 crontab,
                 cwd,
                 state_dir: cli.state_dir,
                 timezone: cli.timezone,
-            })?;
+            }) {
+                Ok(settings) => settings,
+                Err(error) => {
+                    let _ = logging::init(None);
+                    return Err(error.into());
+                }
+            };
+            let target_log = log_file.or_else(|| settings.log_file.clone());
+            if let Err(error) = logging::init(target_log.as_deref().map(|p| {
+                (
+                    p,
+                    settings.log_rotation.max_bytes,
+                    settings.log_rotation.backups,
+                )
+            })) {
+                let _ = logging::init(None);
+                return Err(error.into());
+            }
             // Startup needs a valid crontab; later edits are reloaded by the supervisor.
             let path = &settings.crontab;
             let contents =
@@ -466,12 +512,66 @@ fn run(cli: Cli, command: Command) -> Result<(), CliError> {
                 supervisor::Schedule::new(contents, jobs),
                 &supervisor::CrontabFile(settings.crontab.clone()),
                 settings.timezone,
+                settings.retention,
             )?;
         }
         Command::History {
             limit,
             per_job,
             json,
+            action:
+                Some(HistoryAction::Prune {
+                    keep_per_job,
+                    older_than,
+                    json: prune_json,
+                }),
+        } => {
+            let _ = (limit, per_job);
+            let dir =
+                config::history_state_dir(cli.state_dir.clone()).with_kind(ErrorKind::Config)?;
+            let defaults = config::Settings::load(config::Overrides {
+                state_dir: cli.state_dir,
+                timezone: cli.timezone,
+                ..Default::default()
+            })
+            .map(|s| s.retention)
+            .unwrap_or_default();
+            let policy = config::HistoryRetention {
+                keep_per_job: keep_per_job.unwrap_or(defaults.keep_per_job),
+                max_days: older_than.unwrap_or(defaults.max_days),
+            };
+            let deleted = if dir
+                .join(ledger::DATABASE_NAME)
+                .try_exists()
+                .context("check history database")
+                .with_kind(ErrorKind::State)?
+            {
+                ledger::Ledger::open(&dir)
+                    .with_kind(ErrorKind::State)?
+                    .prune(policy, Utc::now().timestamp())
+                    .with_kind(ErrorKind::State)?
+            } else {
+                0
+            };
+            let report = output::PruneReport {
+                deleted,
+                keep_per_job: policy.keep_per_job,
+                max_days: policy.max_days,
+            };
+            if json || prune_json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&report).context("serialize prune report")?
+                );
+            } else {
+                print!("{}", report.render_human());
+            }
+        }
+        Command::History {
+            limit,
+            per_job,
+            json,
+            action: None,
         } => {
             let dir = config::history_state_dir(cli.state_dir).with_kind(ErrorKind::Config)?;
             let runs = load_history(&dir, limit, per_job)?;
@@ -732,9 +832,6 @@ fn main() -> ExitCode {
     };
     let is_serve = matches!(command, Command::Serve { .. });
     let is_json = command.is_json();
-    if is_serve {
-        logging::init();
-    }
     #[cfg(target_os = "macos")]
     let is_doctor = matches!(command, Command::Doctor);
     match run(cli, command) {

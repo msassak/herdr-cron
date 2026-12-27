@@ -140,7 +140,11 @@ cwd       = "/Users/you/Work"        # Job CWD, default: your home directory, ca
 state_dir = "/Users/you/cron-state"  # Where cron state is stored, default: $XDG_STATE_HOME/herdr-cron or ~/.local/state/herdr-cron
 timezone  = "America/New_York"       # Cron timezone, default: TZ or system timezone
 hc        = "/absolute/path/to/hc"   # Which hc to use, default: `which hc` on PATH
-fresh_mode = "wait"                   # Agent fresh mode, default: "wait"
+fresh_mode = "wait"                  # Agent fresh mode, default: "wait"
+history_keep_per_job = 200           # Max completed runs kept per job (0 = unlimited)
+history_max_days = 30                # Max age in days for completed runs (0 = unlimited)
+log_max_bytes = 5242880              # Rotate daemon.log at 5 MiB (minimum 4096)
+log_backups = 3                      # Number of rotated daemon.log.1..N backups to keep
 
 [spaces]
 work = "sp2a3e089871ad2f6351e351596bbca352" # Map friendly names to Herdr space IDs for offline resolution
@@ -166,7 +170,7 @@ Run `daemon restart` to pick up changes to `config.toml`. It checks the crontab 
 - State lives in `$XDG_STATE_HOME/herdr-cron` or `~/.local/state/herdr-cron`. Use `--state-dir` for an independent schedule and keep it pointed at the same Core session when restarting. `serve` holds an exclusive OS file lock on `serve.lock` in that directory. A second supervisor exits with an error. The OS releases the lock when the supervisor exits, even after a crash.
 - The supervisor records each launch before asking Core to start the job. On restart, it matches labelled terminals to the ledger. A launch that may have happened but cannot be confirmed is marked `unknown`, never reissued.
 - Supervisor logs go to stderr and prefix each line with a UTC timestamp, `herdr-cron`, and a level. Run messages show the command, scheduled time (UTC), terminal ID, and exit status. Job output stays in `history`. For manual `serve`, set `RUST_LOG` to change the default level (`info`).
-- `history` shows the terminal ID, exit result and output tail (up to 1,000 scrollback lines plus the screen, capped at 64 KiB). It is not a raw stdout/stderr log. The supervisor removes finished terminals only after saving the result. Run history is not automatically pruned.
+- `history` shows the terminal ID, exit result and output tail (up to 1,000 scrollback lines plus the screen, capped at 64 KiB). It is not a raw stdout/stderr log. The supervisor removes finished terminals only after saving the result. Completed runs are pruned automatically on startup and every 24 hours according to `history_keep_per_job` (default 200) and `history_max_days` (default 30), or on demand with `herdr-cron history prune`. Daemon logs rotate automatically at `log_max_bytes` (default 5 MiB, keeping `log_backups` = 3 backups).
 
 ## Linux
 

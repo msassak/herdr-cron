@@ -55,6 +55,45 @@ pub struct Overrides {
     pub timezone: Option<Tz>,
 }
 
+const DEFAULT_HISTORY_KEEP_PER_JOB: u32 = 200;
+const DEFAULT_HISTORY_MAX_DAYS: u32 = 30;
+const DEFAULT_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
+const MIN_LOG_MAX_BYTES: u64 = 4 * 1024;
+const DEFAULT_LOG_BACKUPS: u32 = 3;
+const MAX_LOG_BACKUPS: u32 = 20;
+
+/// Retention policy for completed runs in `runs.sqlite3`. Zero disables a limit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct HistoryRetention {
+    pub keep_per_job: u32,
+    pub max_days: u32,
+}
+
+impl Default for HistoryRetention {
+    fn default() -> Self {
+        Self {
+            keep_per_job: DEFAULT_HISTORY_KEEP_PER_JOB,
+            max_days: DEFAULT_HISTORY_MAX_DAYS,
+        }
+    }
+}
+
+/// Size-based rotation settings for `serve --log-file`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LogRotation {
+    pub max_bytes: u64,
+    pub backups: u32,
+}
+
+impl Default for LogRotation {
+    fn default() -> Self {
+        Self {
+            max_bytes: DEFAULT_LOG_MAX_BYTES,
+            backups: DEFAULT_LOG_BACKUPS,
+        }
+    }
+}
+
 /// Default lifecycle for `herdr-cron fresh`: wait and clean up, or leave the agent open.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -88,6 +127,12 @@ pub struct Settings {
     pub fresh_mode: FreshMode,
     /// Friendly space names mapped to Herdr space IDs (`sp...`).
     pub spaces: BTreeMap<String, String>,
+    /// Automatic run history retention policy.
+    pub retention: HistoryRetention,
+    /// Optional rotating log file for `serve`.
+    pub log_file: Option<PathBuf>,
+    /// Rotation limits for `log_file`.
+    pub log_rotation: LogRotation,
     timezone_source: Source,
     hc: Program,
     search_path: Option<OsString>,
@@ -175,6 +220,11 @@ struct FileSettings {
     hc_socket: Option<PathBuf>,
     fresh_mode: Option<FreshMode>,
     spaces: BTreeMap<String, String>,
+    history_keep_per_job: Option<u32>,
+    history_max_days: Option<u32>,
+    log_file: Option<PathBuf>,
+    log_max_bytes: Option<u64>,
+    log_backups: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -189,6 +239,11 @@ struct RawFile {
     hc_socket: Option<toml::Spanned<PathBuf>>,
     fresh_mode: Option<toml::Spanned<String>>,
     spaces: Option<BTreeMap<String, toml::Spanned<String>>>,
+    history_keep_per_job: Option<toml::Spanned<u32>>,
+    history_max_days: Option<toml::Spanned<u32>>,
+    log_file: Option<toml::Spanned<PathBuf>>,
+    log_max_bytes: Option<toml::Spanned<u64>>,
+    log_backups: Option<toml::Spanned<u32>>,
 }
 
 impl Settings {
@@ -398,6 +453,17 @@ fn resolve(overrides: Overrides, environment: &Environment) -> Result<Settings> 
         core_env,
         fresh_mode: file.fresh_mode.unwrap_or_default(),
         spaces: file.spaces,
+        retention: HistoryRetention {
+            keep_per_job: file
+                .history_keep_per_job
+                .unwrap_or(DEFAULT_HISTORY_KEEP_PER_JOB),
+            max_days: file.history_max_days.unwrap_or(DEFAULT_HISTORY_MAX_DAYS),
+        },
+        log_file: file.log_file,
+        log_rotation: LogRotation {
+            max_bytes: file.log_max_bytes.unwrap_or(DEFAULT_LOG_MAX_BYTES),
+            backups: file.log_backups.unwrap_or(DEFAULT_LOG_BACKUPS),
+        },
         timezone_source,
         hc,
         search_path: environment.var("PATH").map(OsStr::to_owned),
@@ -523,6 +589,34 @@ fn parse_file(contents: &str, path: &Path) -> Result<FileSettings> {
             spaces.insert(key.to_owned(), id.to_owned());
         }
     }
+    let log_max_bytes = raw
+        .log_max_bytes
+        .map(|spanned| {
+            let span = spanned.span();
+            let value = spanned.into_inner();
+            if value < MIN_LOG_MAX_BYTES {
+                return Err(located(
+                    span,
+                    format!("log_max_bytes must be at least {MIN_LOG_MAX_BYTES}"),
+                ));
+            }
+            Ok(value)
+        })
+        .transpose()?;
+    let log_backups = raw
+        .log_backups
+        .map(|spanned| {
+            let span = spanned.span();
+            let value = spanned.into_inner();
+            if value > MAX_LOG_BACKUPS {
+                return Err(located(
+                    span,
+                    format!("log_backups must be at most {MAX_LOG_BACKUPS}"),
+                ));
+            }
+            Ok(value)
+        })
+        .transpose()?;
     Ok(FileSettings {
         crontab: path_value("crontab", raw.crontab)?,
         cwd: path_value("cwd", raw.cwd)?,
@@ -533,6 +627,11 @@ fn parse_file(contents: &str, path: &Path) -> Result<FileSettings> {
         hc_socket: path_value("hc_socket", raw.hc_socket)?,
         fresh_mode,
         spaces,
+        history_keep_per_job: raw.history_keep_per_job.map(toml::Spanned::into_inner),
+        history_max_days: raw.history_max_days.map(toml::Spanned::into_inner),
+        log_file: path_value("log_file", raw.log_file)?,
+        log_max_bytes,
+        log_backups,
     })
 }
 
