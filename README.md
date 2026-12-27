@@ -217,10 +217,11 @@ A read-only sidebar section for [Herdr.app](https://herdr.dev) lives in `mod/` (
 ```sh
 mise run build          # target/debug/herdr-cron
 mise run build-release  # target/release/herdr-cron
-mise run tests          # Unit and CLI tests
-mise run tests-e2e      # Slow tests: crontab reload and real Core
-mise run tests-all      # Both
-mise run mod-check      # Validate the Herdr app mod
+mise run test           # Unit, CLI, clippy, and fmt on current host (also test:macos, test:linux, test:all)
+mise run e2e            # Slow e2e tests on current host (also e2e:macos, e2e:linux, e2e:all)
+mise run verify         # Full host verification (also verify:macos, verify:linux, verify:all)
+mise run linux:setup    # Bootstrap the OrbStack Ubuntu VM for Linux testing
+mise run mod-check      # Run mod JS unit tests and validate the Herdr app mod
 ```
 
 The real Core test creates and stops its own instance with a private socket and scratch state.

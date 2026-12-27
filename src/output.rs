@@ -192,6 +192,7 @@ impl From<ledger::Run> for HistoryRun {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub enum StatusStartup {
     Missing,
     Disabled,
@@ -216,6 +217,7 @@ impl StatusStartup {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub enum StatusRuntime {
     Running,
     Stopped,

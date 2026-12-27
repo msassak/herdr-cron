@@ -14,21 +14,61 @@ description = "Install herdr-cron to ~/.local/bin"
 run = "scripts/install.sh"
 
 [tasks.uninstall]
-description = "Remove herdr-cron, its LaunchAgent, config, run history, and logs"
+description = "Remove herdr-cron, its service, config, run history, and logs"
 run = "scripts/uninstall.sh"
-
-[tasks.tests]
-description = "Run unit and CLI tests"
-run = "cargo test --locked"
-
-[tasks.tests-e2e]
-description = "Run the slow tests: crontab reload and the isolated Herdr Core test"
-run = "cargo test --locked -- --ignored"
-
-[tasks.tests-all]
-description = "Run unit, CLI, and end-to-end tests"
-run = "cargo test --locked -- --include-ignored"
 
 [tasks.mod-check]
 description = "Check the Herdr app mod and run its JS unit tests"
 run = "node --test mod/tests/pure.test.mjs && herdr-app check mod/mods/herdr-cron"
+
+[tasks."linux:setup"]
+description = "Create and bootstrap the OrbStack Ubuntu VM for Linux testing"
+run = "scripts/linux-vm.sh"
+
+[tasks.test]
+description = "Run unit, CLI, clippy, and fmt checks on the current host"
+run = "cargo test --locked && cargo clippy --locked --all-targets -- -D warnings && cargo fmt --check"
+
+[tasks."test:macos"]
+description = "Run fast test suite on macOS"
+run = "scripts/run-on-os.sh macos test"
+
+[tasks."test:linux"]
+description = "Run fast test suite on Linux (natively or in OrbStack)"
+run = "scripts/run-on-os.sh linux test"
+
+[tasks."test:all"]
+description = "Run fast test suite on both macOS and Linux"
+depends = ["test:macos", "test:linux"]
+
+[tasks.e2e]
+description = "Run slow e2e tests on the current host"
+run = "cargo test --locked -- --ignored"
+
+[tasks."e2e:macos"]
+description = "Run slow e2e tests on macOS"
+run = "scripts/run-on-os.sh macos e2e"
+
+[tasks."e2e:linux"]
+description = "Run slow e2e tests on Linux (natively or in OrbStack)"
+run = "scripts/run-on-os.sh linux e2e"
+
+[tasks."e2e:all"]
+description = "Run slow e2e tests on both macOS and Linux"
+depends = ["e2e:macos", "e2e:linux"]
+
+[tasks.verify]
+description = "Run unit, CLI, e2e, clippy, and fmt checks on the current host"
+run = "cargo test --locked -- --include-ignored && cargo clippy --locked --all-targets -- -D warnings && cargo fmt --check"
+
+[tasks."verify:macos"]
+description = "Run full verification on macOS"
+run = "scripts/run-on-os.sh macos verify"
+
+[tasks."verify:linux"]
+description = "Run full verification on Linux (natively or in OrbStack)"
+run = "scripts/run-on-os.sh linux verify"
+
+[tasks."verify:all"]
+description = "Run full verification on macOS, Linux, and the Herdr mod"
+depends = ["verify:macos", "verify:linux", "mod-check"]

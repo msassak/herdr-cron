@@ -13,7 +13,9 @@ mod schedule;
 mod space;
 mod supervisor;
 
-use anyhow::{Context, Result, anyhow, ensure};
+#[cfg(target_os = "macos")]
+use anyhow::ensure;
+use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use clap::{CommandFactory as _, Parser, Subcommand};

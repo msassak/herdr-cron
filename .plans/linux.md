@@ -62,8 +62,8 @@ Separate **test kind** from **platform**—no OS privileged as the unnamed defau
 
 ## Order of work
 
-1. **Branch 1 (`linux-daemon`):** move `nix` to `cfg(unix)`, split `src/daemon/` into `mod.rs` + `macos.rs` + `linux.rs` with full cross-platform unit tests, wire `doctor`/`status`/`events`/`main.rs`, update `scripts/uninstall.sh`.
-2. **Branch 2 (`linux-testing`):** add symmetric `mise.toml` tasks (`test`/`e2e`/`verify` × `:macos`/`:linux`/`:all`), split fixture drift tests, add `scripts/linux-vm.sh` + live `systemd --user` e2e test, verify `mise run verify:all`, and update `README.md` / `SKILL.md`.
+1. **Branch 1 (`linux-testing`):** add symmetric `mise.toml` tasks (`test`/`e2e`/`verify` × `:macos`/`:linux`/`:all`), split fixture drift tests, add `scripts/linux-vm.sh` + `scripts/run-on-os.sh`, and verify `mise run verify:all` on macOS + OrbStack Ubuntu.
+2. **Branch 2 (`linux-daemon`):** move `nix` to `cfg(unix)`, split `src/daemon/` into `mod.rs` + `macos.rs` + `linux.rs` with full cross-platform unit tests, wire `doctor`/`status`/`events`/`main.rs`, update `scripts/uninstall.sh`, add live `systemd --user` e2e test, and update `README.md` / `SKILL.md`.
 
 ## Out of scope
 
