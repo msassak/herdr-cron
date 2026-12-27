@@ -184,4 +184,21 @@ mod tests {
         assert!(contents.contains("second-line"), "{contents}");
         assert!(!contents.contains("first-line"), "{contents}");
     }
+
+    #[test]
+    fn rotating_file_rotates_preexisting_oversized_file_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.log");
+        fs::write(&path, "already-exceeds-the-limit-on-disk\n").unwrap();
+
+        let mut log = RotatingFile::open(path.clone(), 16, 2).unwrap();
+        writeln!(log, "fresh").unwrap();
+        log.flush().unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "fresh\n");
+        assert_eq!(
+            fs::read_to_string(backup_path(&path, 1)).unwrap(),
+            "already-exceeds-the-limit-on-disk\n"
+        );
+    }
 }

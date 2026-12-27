@@ -1232,6 +1232,16 @@ fn skill_flag_prints_agent_manual_and_exits_zero() -> anyhow::Result<()> {
 #[test]
 fn history_prune_deletes_old_runs_in_plain_and_json_modes() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
+    let missing_state = dir.path().join("absent-state");
+    let absent = cli(dir.path())
+        .args(["history", "prune", "--json", "--state-dir"])
+        .arg(&missing_state)
+        .output()?;
+    assert!(absent.status.success(), "{absent:?}");
+    let absent_val: serde_json::Value = serde_json::from_slice(&absent.stdout)?;
+    assert_eq!(absent_val["deleted"], 0);
+    assert!(!missing_state.exists());
+
     let state_dir = dir.path().join("state");
     fs::create_dir_all(&state_dir)?;
     let db = rusqlite::Connection::open(state_dir.join("runs.sqlite3"))?;
@@ -1260,6 +1270,26 @@ fn history_prune_deletes_old_runs_in_plain_and_json_modes() -> anyhow::Result<()
     }
     drop(db);
 
+    // Honors config.toml retention even when TZ is invalid.
+    let cfg_dir = dir.path().join(".config/herdr-cron");
+    fs::create_dir_all(&cfg_dir)?;
+    fs::write(
+        cfg_dir.join("config.toml"),
+        format!(
+            "state_dir = \"{}\"\nhistory_keep_per_job = 3\nhistory_max_days = 0\n",
+            state_dir.display()
+        ),
+    )?;
+    let from_cfg = cli(dir.path())
+        .env("TZ", "invalid-zone")
+        .args(["history", "prune", "--json"])
+        .output()?;
+    assert!(from_cfg.status.success(), "{from_cfg:?}");
+    let cfg_val: serde_json::Value = serde_json::from_slice(&from_cfg.stdout)?;
+    assert_eq!(cfg_val["deleted"], 1);
+    assert_eq!(cfg_val["keep_per_job"], 3);
+    assert_eq!(cfg_val["max_days"], 0);
+
     let json_out = cli(dir.path())
         .args([
             "history",
@@ -1276,7 +1306,7 @@ fn history_prune_deletes_old_runs_in_plain_and_json_modes() -> anyhow::Result<()
     assert!(json_out.status.success(), "{json_out:?}");
     assert!(json_out.stderr.is_empty(), "{json_out:?}");
     let val: serde_json::Value = serde_json::from_slice(&json_out.stdout)?;
-    assert_eq!(val["deleted"], 2);
+    assert_eq!(val["deleted"], 1);
     assert_eq!(val["keep_per_job"], 2);
     assert_eq!(val["max_days"], 0);
 
@@ -1295,5 +1325,39 @@ fn history_prune_deletes_old_runs_in_plain_and_json_modes() -> anyhow::Result<()
     assert!(plain_out.status.success(), "{plain_out:?}");
     let text = String::from_utf8(plain_out.stdout)?;
     assert!(text.contains("Pruned 1 run(s)"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn serve_log_file_writes_and_rotates_oversized_log() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cfg_dir = dir.path().join(".config/herdr-cron");
+    fs::create_dir_all(&cfg_dir)?;
+    fs::write(
+        cfg_dir.join("config.toml"),
+        "timezone = \"UTC\"\nlog_max_bytes = 4096\nlog_backups = 2\n",
+    )?;
+    let log = dir.path().join("daemon.log");
+    fs::write(&log, vec![b'x'; 5000])?;
+
+    // Missing crontab triggers a startup log::error! which should rotate the oversized
+    // daemon.log to daemon.log.1 and write the error into the fresh daemon.log.
+    let result = cli(dir.path())
+        .env_remove("RUST_LOG")
+        .args(["serve", "--log-file"])
+        .arg(&log)
+        .arg(dir.path().join("missing-crontab"))
+        .output()?;
+    assert!(!result.status.success(), "{result:?}");
+    assert!(result.stderr.is_empty(), "{result:?}");
+
+    let rotated = dir.path().join("daemon.log.1");
+    assert!(rotated.is_file(), "expected rotated backup");
+    assert_eq!(fs::metadata(&rotated)?.len(), 5000);
+    let current = fs::read_to_string(&log)?;
+    assert!(
+        current.contains("herdr-cron ERROR: ") && current.contains("missing-crontab"),
+        "{current}"
+    );
     Ok(())
 }

@@ -527,15 +527,8 @@ fn run(cli: Cli, command: Command) -> Result<(), CliError> {
                 }),
         } => {
             let _ = (limit, per_job);
-            let dir =
-                config::history_state_dir(cli.state_dir.clone()).with_kind(ErrorKind::Config)?;
-            let defaults = config::Settings::load(config::Overrides {
-                state_dir: cli.state_dir,
-                timezone: cli.timezone,
-                ..Default::default()
-            })
-            .map(|s| s.retention)
-            .unwrap_or_default();
+            let (dir, defaults) =
+                config::history_retention(cli.state_dir).with_kind(ErrorKind::Config)?;
             let policy = config::HistoryRetention {
                 keep_per_job: keep_per_job.unwrap_or(defaults.keep_per_job),
                 max_days: older_than.unwrap_or(defaults.max_days),

@@ -143,7 +143,7 @@ hc        = "/absolute/path/to/hc"   # Which hc to use, default: `which hc` on P
 fresh_mode = "wait"                  # Agent fresh mode, default: "wait"
 history_keep_per_job = 200           # Max completed runs kept per job (0 = unlimited)
 history_max_days = 30                # Max age in days for completed runs (0 = unlimited)
-log_max_bytes = 5242880              # Rotate daemon.log at 5 MiB (minimum 4096)
+log_max_bytes = 5242880              # Rotate daemon.log at 5 MiB (minimum 4096 bytes)
 log_backups = 3                      # Number of rotated daemon.log.1..N backups to keep
 
 [spaces]
