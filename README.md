@@ -65,14 +65,38 @@ You need:
 | Scheduler log | `tail -f ~/Library/Logs/herdr-cron/daemon.log` |
 | List job terminals | `hc ls --all --label herdr-cron=true` |
 | Watch a running job | `hc attach <terminal>` (Ctrl+\ detaches) |
-| Wake an agent for a task | `herdr-cron wake --template <tpl> --space <space> "<task>"` |
-| Message an existing agent | `herdr-cron send --agent <name> "<message>"` |
 | Apply `config.toml` changes or an upgrade | `herdr-cron daemon restart` |
 | Pause scheduling | `herdr-cron daemon stop` |
 | Health check | `herdr-cron doctor` |
 | Agent manual | `herdr-cron --skill` |
 
 `doctor` checks your settings, whether the agent starts at login, and whether it is running now. It suggests fixes without changing anything. It uses color in a terminal; set `NO_COLOR=1` for plain text.
+
+## Scheduling agents
+
+Use `herdr-cron wake` and `herdr-cron send` in your crontab (or directly from a shell) to drive agents in Herdr Core:
+
+- **`herdr-cron wake`** starts a **new** agent/terminal for each run (from an `hc` template or command).
+  - **Context:** fresh every time.
+  - **Lifecycle:** leaves the new tab open by default (`wake_mode = "open"`), or waits, records output in `history`, and cleans up on `done`/`idle` (`--wait` / `wake_mode = "wait"`, keeping it open if `blocked`/`error`).
+  - **Use cases:** periodic independent tasks where you want a clean context—morning commit review, nightly audit, scheduled report, one-shot `pi -p` checks.
+
+- **`herdr-cron send`** messages an **existing** long-lived agent in place.
+  - **Context:** persistent across runs (remembers prior turns, files, and findings).
+  - **Lifecycle:** targets an open terminal (`--agent`, `--space`, `--label`); fails `not_found` if you closed it (unless `--ensure <template>` is passed), and never `--force`s a `blocked` agent.
+  - **Use cases:** ongoing roles you keep open in a space—CI/triage monitor ("recheck CI and only flag *new* failures"), PR watcher, or periodic nudges to an active work agent.
+
+**Rule of thumb:** clean slate per run → `wake`; ongoing memory/continuity → `send`.
+
+```cron
+# name: Morning commit review
+0 8 * * 1-5 herdr-cron wake --template reviewer --space work --cwd /Users/you/repo "Review yesterday's commits"
+
+# name: CI triage nudge
+*/30 * * * * herdr-cron send --space work --agent triage "Check CI failures and summarize"
+```
+
+Run `herdr-cron --skill` for the full agent manual (templates, space resolution, `--json` contracts, and safety rules).
 
 ## Upgrade
 

@@ -97,7 +97,7 @@ enum Command {
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..=600))]
         timeout: Option<u64>,
     },
-    /// Launch a coding agent in Herdr Core for a scheduled task.
+    /// Launch an agent in Herdr Core for a scheduled task.
     Wake {
         /// hc template name to launch (conflicts with --command).
         #[arg(long, conflicts_with = "command")]
