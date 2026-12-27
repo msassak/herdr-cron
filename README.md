@@ -78,7 +78,7 @@ Use `herdr-cron wake` and `herdr-cron send` in your crontab (or directly from a 
 
 - **`herdr-cron wake`** starts a **new** agent/terminal for each run (from an `hc` template or command).
   - **Context:** fresh every time.
-  - **Lifecycle:** leaves the new tab open by default (`wake_mode = "open"`), or waits, records output in `history`, and cleans up on `done`/`idle` (`--wait` / `wake_mode = "wait"`, keeping it open if `blocked`/`error`).
+  - **Lifecycle:** waits, records output in `history`, and cleans up on `done`/`idle` by default (`wake_mode = "wait"`, keeping it open if `blocked`/`error`), or leaves the new tab open (`--detach` / `wake_mode = "open"`).
   - **Use cases:** periodic independent tasks where you want a clean context—morning commit review, nightly audit, scheduled report, one-shot `pi -p` checks.
 
 - **`herdr-cron send`** messages an **existing** long-lived agent in place.
@@ -148,7 +148,7 @@ cwd = "/Users/you/Work"            # Default: your home directory
 state_dir = "/Users/you/cron-state" # Default: $XDG_STATE_HOME/herdr-cron or ~/.local/state/herdr-cron
 timezone = "America/New_York"     # Default: TZ or system timezone
 hc = "/absolute/path/to/hc"        # Default: find hc on PATH
-wake_mode = "open"                  # Default: "open" (leave agent open) or "wait" (wait + clean up)
+wake_mode = "wait"                  # Default: "wait" (wait + clean up) or "open" (leave agent open)
 
 [spaces]
 work = "sp2a3e089871ad2f6351e351596bbca352" # Map friendly names to Herdr space IDs for offline resolution

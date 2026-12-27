@@ -66,13 +66,14 @@ herdr-cron wake --command /bin/sh -c "echo hello" --wait
 - Checks `first_message.sent`; exits nonzero if the initial prompt was not delivered
   (leaving the terminal running for inspection).
 - **Lifecycle (`wake_mode`):**
-  - Default is `open` (leaves the agent tab open in Herdr so you can inspect or continue it).
-  - Set `wake_mode = "wait"` in `config.toml` or pass `--wait` per job to wait for turn
-    completion (`hc wait`), print the output tail (captured in `herdr-cron history`), and
-    clean up (`hc kill` + `hc rm`) on clean `done`/`idle`.
+  - Default is `wait`: waits for turn completion (`hc wait`), prints the output tail
+    (captured in `herdr-cron history`), and cleans up (`hc kill` + `hc rm`) on clean
+    `done`/`idle`.
   - In `wait` mode, if the agent ends in `blocked` or `error` (or times out), `wake`
     leaves it alive so it surfaces in Herdr's "Needs you".
-  - Pass `--detach` to override `wake_mode = "wait"` for a single job.
+  - Set `wake_mode = "open"` in `config.toml` or pass `--detach` per job to leave the
+    agent tab open in Herdr so you can inspect or continue it.
+  - Pass `--wait` to override `wake_mode = "open"` for a single job.
 - **`--space <name-or-id>`:** Attaches `herdr.space=<id>` so the agent appears in that
   Herdr space even if Herdr.app is closed when cron fires.
 
@@ -100,7 +101,7 @@ herdr-cron send --label cron.role=triage --wait "Summarize open PRs"
 ```toml
 crontab = "crontab"
 timezone = "America/Chicago"
-wake_mode = "open"              # "open" (default) or "wait"
+wake_mode = "wait"              # "wait" (default) or "open"
 
 [spaces]
 work = "sp2a3e089871ad2f6351e351596bbca352"

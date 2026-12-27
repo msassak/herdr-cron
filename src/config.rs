@@ -55,12 +55,12 @@ pub struct Overrides {
     pub timezone: Option<Tz>,
 }
 
-/// Default lifecycle for `herdr-cron wake`: leave the agent open, or wait and clean up.
+/// Default lifecycle for `herdr-cron wake`: wait and clean up, or leave the agent open.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WakeMode {
-    #[default]
     Open,
+    #[default]
     Wait,
 }
 
@@ -1000,15 +1000,15 @@ hc_socket = "core.sock"
         let home = tempfile::tempdir().unwrap();
         let env = environment(home.path(), &[]);
         let defaults = resolve(Overrides::default(), &env).unwrap();
-        assert_eq!(defaults.wake_mode, WakeMode::Open);
+        assert_eq!(defaults.wake_mode, WakeMode::Wait);
         assert!(defaults.spaces.is_empty());
 
         write_config(
             home.path(),
-            "wake_mode = \"wait\"\n\n[spaces]\nherdr-cron = \"sp2a3e\"\n",
+            "wake_mode = \"open\"\n\n[spaces]\nherdr-cron = \"sp2a3e\"\n",
         );
         let loaded = resolve(Overrides::default(), &env).unwrap();
-        assert_eq!(loaded.wake_mode, WakeMode::Wait);
+        assert_eq!(loaded.wake_mode, WakeMode::Open);
         assert_eq!(
             loaded.spaces.get("herdr-cron").map(String::as_str),
             Some("sp2a3e")
