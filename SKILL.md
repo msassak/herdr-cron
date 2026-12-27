@@ -47,7 +47,8 @@ overridable via `crontab = ...` in `config.toml`).
   invalid, it logs a warning and keeps the last valid schedule. Always run
   `herdr-cron check` after editing.
 - **Overlap & missed runs:** Same job is skipped if its previous terminal is still live.
-  Missed minutes are never replayed.
+  Missed runs (for example while the machine is asleep or the scheduler is stopped) are
+  skipped and not caught up when it wakes.
 - **LaunchAgent `PATH`:** On macOS, the login service does not load shell profiles or
   activate mise. Use absolute paths or set `PATH` explicitly inside job scripts.
 

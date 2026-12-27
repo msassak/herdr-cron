@@ -146,7 +146,7 @@ The LaunchAgent uses the resolved `hc` path, your home, and the relevant XDG and
 
 ## Runs and recovery
 
-- Different jobs may run concurrently. A job is skipped if its previous terminal is still live. Missed minutes are not replayed. If Core cannot be reached, dispatch pauses until it can inspect existing runs again.
+- Different jobs may run concurrently. A job is skipped if its previous terminal is still live. Missed runs (for example while the machine is asleep or the scheduler is stopped) are skipped and not caught up when it wakes. If Core cannot be reached, dispatch pauses until it can inspect existing runs again.
 - State lives in `$XDG_STATE_HOME/herdr-cron` or `~/.local/state/herdr-cron`. Use `--state-dir` for an independent schedule and keep it pointed at the same Core session when restarting. `serve` holds an exclusive OS file lock on `serve.lock` in that directory. A second supervisor exits with an error. The OS releases the lock when the supervisor exits, even after a crash.
 - The supervisor records each launch before asking Core to start the job. On restart, it matches labelled terminals to the ledger. A launch that may have happened but cannot be confirmed is marked `unknown`, never reissued.
 - Supervisor logs go to stderr and prefix each line with a UTC timestamp, `herdr-cron`, and a level. Run messages show the command, scheduled time (UTC), terminal ID, and exit status. Job output stays in `history`. For manual `serve`, set `RUST_LOG` to change the default level (`info`).
