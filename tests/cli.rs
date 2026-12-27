@@ -667,7 +667,7 @@ fn events_json_fails_on_missing_config() -> anyhow::Result<()> {
 }
 
 #[test]
-fn wake_json_and_plain_use_configured_space_and_fake_hc() -> anyhow::Result<()> {
+fn fresh_json_and_plain_use_configured_space_and_fake_hc() -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
 
     let home = tempfile::tempdir()?;
@@ -675,7 +675,7 @@ fn wake_json_and_plain_use_configured_space_and_fake_hc() -> anyhow::Result<()> 
     fs::create_dir_all(&config)?;
     fs::write(
         config.join("config.toml"),
-        "timezone = \"UTC\"\nwake_mode = \"open\"\n\n[spaces]\nwork = \"sp123abc\"\n",
+        "timezone = \"UTC\"\nfresh_mode = \"open\"\n\n[spaces]\nwork = \"sp123abc\"\n",
     )?;
     let hc = home.path().join("fake-hc");
     fs::write(
@@ -687,7 +687,7 @@ fn wake_json_and_plain_use_configured_space_and_fake_hc() -> anyhow::Result<()> 
     let json_res = cli(home.path())
         .env("HERDR_CRON_HC", &hc)
         .args([
-            "wake",
+            "fresh",
             "--json",
             "--template",
             "reviewer",
@@ -707,7 +707,7 @@ fn wake_json_and_plain_use_configured_space_and_fake_hc() -> anyhow::Result<()> 
     let plain_res = cli(home.path())
         .env("HERDR_CRON_HC", &hc)
         .args([
-            "wake",
+            "fresh",
             "--template",
             "reviewer",
             "--space",
@@ -757,7 +757,7 @@ fn send_json_reports_blocked_error_kind() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires installed hc; starts a private local core"]
-fn wake_and_send_work_against_real_core() -> anyhow::Result<()> {
+fn fresh_and_send_work_against_real_core() -> anyhow::Result<()> {
     use std::{os::unix::fs::PermissionsExt as _, path::PathBuf};
 
     struct PrivateCore(PathBuf);
@@ -814,14 +814,14 @@ fn wake_and_send_work_against_real_core() -> anyhow::Result<()> {
     fs::create_dir_all(&cfg)?;
     fs::write(
         cfg.join("config.toml"),
-        "timezone = \"UTC\"\nwake_mode = \"open\"\n\n[spaces]\nwork = \"sp123abc\"\n",
+        "timezone = \"UTC\"\nfresh_mode = \"open\"\n\n[spaces]\nwork = \"sp123abc\"\n",
     )?;
 
-    // 1. wake --detach into configured space `work` (`sp123abc`).
+    // 1. fresh --detach into configured space `work` (`sp123abc`).
     let woke = cli(&home)
         .env("HERDR_CRON_HC", &wrapper)
         .args([
-            "wake",
+            "fresh",
             "--json",
             "--space",
             "work",
@@ -940,7 +940,7 @@ fn wake_and_send_work_against_real_core() -> anyhow::Result<()> {
     let missing_err: serde_json::Value = serde_json::from_slice(&missing.stderr)?;
     assert_eq!(missing_err["error"]["kind"], "not_found");
 
-    // 6. Real hc template (emitting OSC 7501 idle readiness) + `send --ensure` + `wake --template`.
+    // 6. Real hc template (emitting OSC 7501 idle readiness) + `send --ensure` + `fresh --template`.
     let tpl_dir = dir.path().join("config/herdr-core/templates");
     fs::create_dir_all(&tpl_dir)?;
     let fake_agent = dir.path().join("fake-agent.sh");
@@ -978,13 +978,13 @@ fn wake_and_send_work_against_real_core() -> anyhow::Result<()> {
     let woke_tpl = cli(&home)
         .env("HERDR_CRON_HC", &wrapper)
         .args([
-            "wake",
+            "fresh",
             "--json",
             "--template",
             "echo-tpl",
             "--space",
             "work",
-            "hello-wake",
+            "hello-fresh",
         ])
         .output()?;
     assert!(woke_tpl.status.success(), "{woke_tpl:?}");
@@ -992,11 +992,11 @@ fn wake_and_send_work_against_real_core() -> anyhow::Result<()> {
     assert_eq!(woke_tpl_json["space"], "sp123abc");
     assert_eq!(woke_tpl_json["mode"], "open");
 
-    // 7. wake --wait captures output and cleans up the terminal on completion.
+    // 7. fresh --wait captures output and cleans up the terminal on completion.
     let synced = cli(&home)
         .env("HERDR_CRON_HC", &wrapper)
         .args([
-            "wake",
+            "fresh",
             "--json",
             "--wait",
             "--timeout",
@@ -1222,7 +1222,7 @@ fn skill_flag_prints_agent_manual_and_exits_zero() -> anyhow::Result<()> {
     assert!(result.status.success(), "{result:?}");
     assert!(result.stderr.is_empty(), "{result:?}");
     let manual = String::from_utf8(result.stdout)?;
-    assert!(manual.contains("herdr-cron wake"), "{manual}");
+    assert!(manual.contains("herdr-cron fresh"), "{manual}");
     assert!(manual.contains("herdr-cron send"), "{manual}");
     assert!(manual.contains("# name:"), "{manual}");
     assert!(manual.contains("--json"), "{manual}");

@@ -1,7 +1,7 @@
-//! Pure `wake` and `send` agent workflows over an injected `AgentCore`.
+//! Pure `fresh` and `send` agent workflows over an injected `AgentCore`.
 
 use crate::{
-    config::WakeMode,
+    config::FreshMode,
     hc::{
         Hc, HcError, LaunchAgentResult, LaunchAgentSpec, LiveTerminalBrief, SendOutcome,
         WaitOutcome,
@@ -61,29 +61,29 @@ impl AgentCore for Hc {
 }
 
 #[derive(Clone, Debug)]
-pub struct WakeRequest {
+pub struct FreshRequest {
     pub template: Option<String>,
     pub command: Vec<String>,
     pub task: Option<String>,
     pub space: Option<String>,
     pub cwd: Option<PathBuf>,
     pub name: Option<String>,
-    pub mode: WakeMode,
+    pub mode: FreshMode,
     pub timeout: Option<u64>,
     pub keep: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct WakeReport {
+pub struct FreshReport {
     pub terminal: String,
     pub space: Option<String>,
-    pub mode: WakeMode,
+    pub mode: FreshMode,
     pub status: Option<String>,
     pub cleaned_up: bool,
     pub output: Option<String>,
 }
 
-impl WakeReport {
+impl FreshReport {
     pub fn render_human(&self) -> String {
         let mut out = String::new();
         let _ = writeln!(out, "terminal: {}", self.terminal);
@@ -105,7 +105,10 @@ impl WakeReport {
     }
 }
 
-pub fn wake(core: &impl AgentCore, req: &WakeRequest) -> std::result::Result<WakeReport, CliError> {
+pub fn fresh(
+    core: &impl AgentCore,
+    req: &FreshRequest,
+) -> std::result::Result<FreshReport, CliError> {
     let mut argv = match (&req.template, req.command.is_empty()) {
         (Some(template), true) => vec![template.clone()],
         (None, false) => req.command.clone(),
@@ -152,11 +155,11 @@ pub fn wake(core: &impl AgentCore, req: &WakeRequest) -> std::result::Result<Wak
         ));
     }
 
-    if req.mode == WakeMode::Open {
-        return Ok(WakeReport {
+    if req.mode == FreshMode::Open {
+        return Ok(FreshReport {
             terminal: launched.address,
             space: req.space.clone(),
-            mode: WakeMode::Open,
+            mode: FreshMode::Open,
             status: None,
             cleaned_up: false,
             output: None,
@@ -177,10 +180,10 @@ pub fn wake(core: &impl AgentCore, req: &WakeRequest) -> std::result::Result<Wak
         true
     };
 
-    Ok(WakeReport {
+    Ok(FreshReport {
         terminal: launched.address,
         space: req.space.clone(),
-        mode: WakeMode::Wait,
+        mode: FreshMode::Wait,
         status: waited.status.or(Some(waited.reason)),
         cleaned_up,
         output: Some(output),
@@ -478,22 +481,22 @@ mod tests {
     }
 
     #[test]
-    fn wake_open_attaches_space_and_checks_first_message() {
+    fn fresh_open_attaches_space_and_checks_first_message() {
         let core = FakeCore::default();
-        let req = WakeRequest {
+        let req = FreshRequest {
             template: Some("reviewer".into()),
             command: vec![],
             task: Some("Review PR".into()),
             space: Some("sp123".into()),
             cwd: Some(PathBuf::from("/tmp")),
             name: Some("review".into()),
-            mode: WakeMode::Open,
+            mode: FreshMode::Open,
             timeout: None,
             keep: false,
         };
-        let report = wake(&core, &req).unwrap();
+        let report = fresh(&core, &req).unwrap();
         assert_eq!(report.terminal, "t99");
-        assert_eq!(report.mode, WakeMode::Open);
+        assert_eq!(report.mode, FreshMode::Open);
         assert!(!report.cleaned_up);
         assert!(core.killed.borrow().is_empty());
         assert_eq!(
@@ -506,26 +509,26 @@ mod tests {
             first_message_sent: Some(false),
             first_message_reason: Some("trust dialog".into()),
         });
-        let err = wake(&core, &req).unwrap_err();
+        let err = fresh(&core, &req).unwrap_err();
         assert!(format!("{:#}", err.source).contains("trust dialog"));
     }
 
     #[test]
-    fn wake_wait_cleans_up_on_done_and_preserves_blocked() {
+    fn fresh_wait_cleans_up_on_done_and_preserves_blocked() {
         let core = FakeCore::default();
         *core.read_output.borrow_mut() = "summary line".into();
-        let req = WakeRequest {
+        let req = FreshRequest {
             template: Some("reviewer".into()),
             command: vec![],
             task: Some("Review".into()),
             space: Some("sp123".into()),
             cwd: None,
             name: None,
-            mode: WakeMode::Wait,
+            mode: FreshMode::Wait,
             timeout: Some(60),
             keep: false,
         };
-        let report = wake(&core, &req).unwrap();
+        let report = fresh(&core, &req).unwrap();
         assert!(report.cleaned_up);
         assert_eq!(report.output.as_deref(), Some("summary line"));
         assert_eq!(*core.killed.borrow(), vec!["t99".to_owned()]);
@@ -538,7 +541,7 @@ mod tests {
             status: Some("blocked".into()),
             exit_code: None,
         });
-        let report = wake(&blocked_core, &req).unwrap();
+        let report = fresh(&blocked_core, &req).unwrap();
         assert!(!report.cleaned_up);
         assert_eq!(report.status.as_deref(), Some("blocked"));
         assert!(blocked_core.killed.borrow().is_empty());

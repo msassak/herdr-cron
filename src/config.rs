@@ -55,16 +55,16 @@ pub struct Overrides {
     pub timezone: Option<Tz>,
 }
 
-/// Default lifecycle for `herdr-cron wake`: wait and clean up, or leave the agent open.
+/// Default lifecycle for `herdr-cron fresh`: wait and clean up, or leave the agent open.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum WakeMode {
+pub enum FreshMode {
     Open,
     #[default]
     Wait,
 }
 
-impl WakeMode {
+impl FreshMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Open => "open",
@@ -84,8 +84,8 @@ pub struct Settings {
     pub timezone: Tz,
     /// Effective `HC_SESSION` and `HC_SOCKET`, when set.
     pub core_env: BTreeMap<String, OsString>,
-    /// Default lifecycle for `herdr-cron wake`.
-    pub wake_mode: WakeMode,
+    /// Default lifecycle for `herdr-cron fresh`.
+    pub fresh_mode: FreshMode,
     /// Friendly space names mapped to Herdr space IDs (`sp...`).
     pub spaces: BTreeMap<String, String>,
     timezone_source: Source,
@@ -173,7 +173,7 @@ struct FileSettings {
     hc: Option<Program>,
     hc_session: Option<String>,
     hc_socket: Option<PathBuf>,
-    wake_mode: Option<WakeMode>,
+    fresh_mode: Option<FreshMode>,
     spaces: BTreeMap<String, String>,
 }
 
@@ -187,7 +187,7 @@ struct RawFile {
     hc: Option<toml::Spanned<PathBuf>>,
     hc_session: Option<toml::Spanned<String>>,
     hc_socket: Option<toml::Spanned<PathBuf>>,
-    wake_mode: Option<toml::Spanned<String>>,
+    fresh_mode: Option<toml::Spanned<String>>,
     spaces: Option<BTreeMap<String, toml::Spanned<String>>>,
 }
 
@@ -396,7 +396,7 @@ fn resolve(overrides: Overrides, environment: &Environment) -> Result<Settings> 
         cwd,
         timezone,
         core_env,
-        wake_mode: file.wake_mode.unwrap_or_default(),
+        fresh_mode: file.fresh_mode.unwrap_or_default(),
         spaces: file.spaces,
         timezone_source,
         hc,
@@ -490,16 +490,16 @@ fn parse_file(contents: &str, path: &Path) -> Result<FileSettings> {
         }
         other => path_value("hc", other)?.map(Program::Path),
     };
-    let wake_mode = raw
-        .wake_mode
+    let fresh_mode = raw
+        .fresh_mode
         .map(|spanned| {
             let span = spanned.span();
             match spanned.into_inner().trim() {
-                "open" => Ok(WakeMode::Open),
-                "wait" => Ok(WakeMode::Wait),
+                "open" => Ok(FreshMode::Open),
+                "wait" => Ok(FreshMode::Wait),
                 _ => Err(located(
                     span,
-                    "wake_mode must be \"open\" or \"wait\"".to_owned(),
+                    "fresh_mode must be \"open\" or \"wait\"".to_owned(),
                 )),
             }
         })
@@ -531,7 +531,7 @@ fn parse_file(contents: &str, path: &Path) -> Result<FileSettings> {
         hc,
         hc_session,
         hc_socket: path_value("hc_socket", raw.hc_socket)?,
-        wake_mode,
+        fresh_mode,
         spaces,
     })
 }
@@ -996,27 +996,27 @@ hc_socket = "core.sock"
     }
 
     #[test]
-    fn wake_mode_and_spaces_parse_and_validate() {
+    fn fresh_mode_and_spaces_parse_and_validate() {
         let home = tempfile::tempdir().unwrap();
         let env = environment(home.path(), &[]);
         let defaults = resolve(Overrides::default(), &env).unwrap();
-        assert_eq!(defaults.wake_mode, WakeMode::Wait);
+        assert_eq!(defaults.fresh_mode, FreshMode::Wait);
         assert!(defaults.spaces.is_empty());
 
         write_config(
             home.path(),
-            "wake_mode = \"open\"\n\n[spaces]\nherdr-cron = \"sp2a3e\"\n",
+            "fresh_mode = \"open\"\n\n[spaces]\nherdr-cron = \"sp2a3e\"\n",
         );
         let loaded = resolve(Overrides::default(), &env).unwrap();
-        assert_eq!(loaded.wake_mode, WakeMode::Open);
+        assert_eq!(loaded.fresh_mode, FreshMode::Open);
         assert_eq!(
             loaded.spaces.get("herdr-cron").map(String::as_str),
             Some("sp2a3e")
         );
 
-        write_config(home.path(), "wake_mode = \"bad\"\n");
+        write_config(home.path(), "fresh_mode = \"bad\"\n");
         let err = format!("{:#}", resolve(Overrides::default(), &env).unwrap_err());
-        assert!(err.contains("wake_mode"), "{err}");
+        assert!(err.contains("fresh_mode"), "{err}");
 
         write_config(home.path(), "[spaces]\nwork = \"not-an-id\"\n");
         let err = format!("{:#}", resolve(Overrides::default(), &env).unwrap_err());

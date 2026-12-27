@@ -98,7 +98,7 @@ enum Command {
         timeout: Option<u64>,
     },
     /// Launch an agent in Herdr Core for a scheduled task.
-    Wake {
+    Fresh {
         /// hc template name to launch (conflicts with --command).
         #[arg(long, conflicts_with = "command")]
         template: Option<String>,
@@ -114,16 +114,16 @@ enum Command {
         /// Terminal name in Herdr Core.
         #[arg(long)]
         name: Option<String>,
-        /// Wait for the turn to complete and clean up on done/idle (overrides wake_mode).
+        /// Wait for the turn to complete and clean up on done/idle (overrides fresh_mode).
         #[arg(long, conflicts_with = "detach")]
         wait: bool,
-        /// Leave the agent terminal open after launch (overrides wake_mode).
+        /// Leave the agent terminal open after launch (overrides fresh_mode).
         #[arg(long, conflicts_with = "wait")]
         detach: bool,
         /// Pass --keep to hc run so the terminal recovers on unexpected loss.
         #[arg(long)]
         keep: bool,
-        /// Wait timeout in seconds (used with --wait or wake_mode = "wait").
+        /// Wait timeout in seconds (used with --wait or fresh_mode = "wait").
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..=3_600))]
         timeout: Option<u64>,
         /// Emit machine-readable JSON.
@@ -204,7 +204,7 @@ impl Command {
                 | Self::History { json: true, .. }
                 | Self::Status { json: true }
                 | Self::Events { json: true, .. }
-                | Self::Wake { json: true, .. }
+                | Self::Fresh { json: true, .. }
                 | Self::Send { json: true, .. }
         )
     }
@@ -515,7 +515,7 @@ fn run(cli: Cli, command: Command) -> Result<(), CliError> {
                 json,
             )?;
         }
-        Command::Wake {
+        Command::Fresh {
             template,
             command,
             space: space_arg,
@@ -548,11 +548,11 @@ fn run(cli: Cli, command: Command) -> Result<(), CliError> {
                 .transpose()
                 .with_kind(ErrorKind::Config)?;
             let mode = if wait {
-                config::WakeMode::Wait
+                config::FreshMode::Wait
             } else if detach {
-                config::WakeMode::Open
+                config::FreshMode::Open
             } else {
-                settings.wake_mode
+                settings.fresh_mode
             };
             let core = hc::Hc::new(
                 settings
@@ -561,9 +561,9 @@ fn run(cli: Cli, command: Command) -> Result<(), CliError> {
                     .into_os_string(),
             )
             .with_env(settings.core_env);
-            let report = agent::wake(
+            let report = agent::fresh(
                 &core,
-                &agent::WakeRequest {
+                &agent::FreshRequest {
                     template,
                     command,
                     task,
@@ -578,7 +578,7 @@ fn run(cli: Cli, command: Command) -> Result<(), CliError> {
             if json {
                 println!(
                     "{}",
-                    serde_json::to_string(&report).context("serialize wake report")?
+                    serde_json::to_string(&report).context("serialize fresh report")?
                 );
             } else {
                 print!("{}", report.render_human());
