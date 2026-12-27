@@ -61,6 +61,7 @@ pub struct LiveTerminalBrief {
     pub address: String,
     pub name: Option<String>,
     pub status: Option<String>,
+    pub where_label: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -295,6 +296,7 @@ impl Hc {
                 address: t.address,
                 name: t.name,
                 status: t.status,
+                where_label: t.where_label,
             })
             .collect())
     }
@@ -388,6 +390,8 @@ struct LiveTerminalWire {
     state: Option<String>,
     #[serde(default)]
     status: Option<String>,
+    #[serde(default, rename = "where")]
+    where_label: Option<String>,
 }
 
 #[derive(Deserialize)]

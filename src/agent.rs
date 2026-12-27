@@ -229,6 +229,10 @@ impl SendReport {
     }
 }
 
+fn tab_name(where_label: &str) -> Option<&str> {
+    where_label.rsplit_once(" / ").map(|(_, tab)| tab)
+}
+
 fn resolve_target(
     core: &impl AgentCore,
     req: &SendRequest,
@@ -249,7 +253,21 @@ fn resolve_target(
     }
     let mut matches = core.list_live_by_labels(&query_labels)?;
     if let Some(name) = &req.agent {
-        matches.retain(|t| t.name.as_deref() == Some(name.as_str()) || t.address == *name);
+        matches.retain(|t| {
+            t.name.as_deref() == Some(name.as_str())
+                || t.address == *name
+                || t.where_label.as_deref().and_then(tab_name) == Some(name.as_str())
+        });
+    }
+    if matches.len() > 1 {
+        let agents: Vec<_> = matches
+            .iter()
+            .filter(|t| t.status.is_some())
+            .cloned()
+            .collect();
+        if agents.len() == 1 {
+            matches = agents;
+        }
     }
     match matches.as_slice() {
         [] => Ok(None),
@@ -259,8 +277,10 @@ fn resolve_target(
             Err(CliError::new(
                 ErrorKind::Config,
                 anyhow!(
-                    "multiple live terminals match ({}); specify --agent <name> or a narrower --label",
-                    addrs.join(", ")
+                    "multiple live terminals match ({}); disambiguate with a unique `hc` --name \
+                     or a label (`hc label {} role=<name>` + `--label role=<name>`)",
+                    addrs.join(", "),
+                    addrs[0]
                 ),
             ))
         }
@@ -534,5 +554,46 @@ mod tests {
         assert!(report.spawned);
         assert_eq!(report.terminal, "t99");
         assert!(core.launched.borrow()[0].keep);
+    }
+
+    #[test]
+    fn send_resolves_herdr_tab_name_and_rejects_ambiguous_panes() {
+        let core = FakeCore::default();
+        *core.live_list.borrow_mut() = vec![
+            LiveTerminalBrief {
+                address: "t15j".into(),
+                name: None,
+                status: Some("idle".into()),
+                where_label: Some("cron-test / poet".into()),
+            },
+            LiveTerminalBrief {
+                address: "t15s".into(),
+                name: None,
+                status: None, // plain shell in same tab
+                where_label: Some("cron-test / poet".into()),
+            },
+        ];
+        let req = SendRequest {
+            agent: Some("poet".into()),
+            labels: vec![],
+            space: Some("sp5d98".into()),
+            text: "Write a sonnet".into(),
+            wait: false,
+            timeout: None,
+            ensure_template: None,
+            cwd: None,
+        };
+        let report = send(&core, &req).unwrap();
+        assert_eq!(report.terminal, "t15j");
+
+        // Two agents in the same tab: refuse to guess and report disambiguation hint.
+        core.live_list.borrow_mut()[1].status = Some("idle".into());
+        let err = send(&core, &req).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Config);
+        let msg = format!("{:#}", err.source);
+        assert!(
+            msg.contains("t15j") && msg.contains("t15s") && msg.contains("hc label"),
+            "{msg}"
+        );
     }
 }
