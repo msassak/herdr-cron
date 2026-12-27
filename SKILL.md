@@ -18,7 +18,7 @@ herdr-cron events --json --once --timeout 30   # block until daemon/crontab/run 
 herdr-cron doctor                      # read-only health check (config, [spaces], launchd, Core)
 ```
 
-- `--json` is available on `check`, `history`, `status`, `events`, `wake`, and `send`.
+- `--json` is available on `check`, `history`, `status`, `events`, `fresh`, and `send`.
 - Success JSON goes to stdout (exit 0). Errors on `--json` go to **stderr** as
   `{"error":{"kind":"...","message":"..."}}` (exit 1), matching `hc --json`.
 - Error kinds: `config`, `crontab`, `state`, `not_found`, `blocked`, `error`.
@@ -31,7 +31,7 @@ overridable via `crontab = ...` in `config.toml`).
 
 ```cron
 # name: Morning commit review
-0 8 * * 1-5 herdr-cron wake --template reviewer --space work --cwd /Users/you/repo "Review yesterday's commits"
+0 8 * * 1-5 herdr-cron fresh --template reviewer --space work --cwd /Users/you/repo "Review yesterday's commits"
 
 # name: CI triage nudge
 */30 * * * * herdr-cron send --space work --agent triage "Check CI failures and summarize"
@@ -52,28 +52,28 @@ overridable via `crontab = ...` in `config.toml`).
 - **LaunchAgent `PATH`:** On macOS, the login service does not load shell profiles or
   activate mise. Use absolute paths or set `PATH` explicitly inside job scripts.
 
-## Wake an agent for a task (`herdr-cron wake`)
+## Start a fresh agent for a task (`herdr-cron fresh`)
 
 Check available templates first with `hc templates`.
 
 ```sh
-herdr-cron wake --template reviewer --space work --cwd /path/to/repo "Review src/x.rs; read-only"
-herdr-cron wake --command /bin/sh -c "echo hello" --wait
+herdr-cron fresh --template reviewer --space work --cwd /path/to/repo "Review src/x.rs; read-only"
+herdr-cron fresh --command /bin/sh -c "echo hello" --wait
 ```
 
 - Always launches with `--outlive-parent --no-parent` so the agent survives when the
   cron wrapper terminal exits.
 - Checks `first_message.sent`; exits nonzero if the initial prompt was not delivered
   (leaving the terminal running for inspection).
-- **Lifecycle (`wake_mode`):**
+- **Lifecycle (`fresh_mode`):**
   - Default is `wait`: waits for turn completion (`hc wait`), prints the output tail
     (captured in `herdr-cron history`), and cleans up (`hc kill` + `hc rm`) on clean
     `done`/`idle`.
-  - In `wait` mode, if the agent ends in `blocked` or `error` (or times out), `wake`
+  - In `wait` mode, if the agent ends in `blocked` or `error` (or times out), `fresh`
     leaves it alive so it surfaces in Herdr's "Needs you".
-  - Set `wake_mode = "open"` in `config.toml` or pass `--detach` per job to leave the
+  - Set `fresh_mode = "open"` in `config.toml` or pass `--detach` per job to leave the
     agent tab open in Herdr so you can inspect or continue it.
-  - Pass `--wait` to override `wake_mode = "open"` for a single job.
+  - Pass `--wait` to override `fresh_mode = "open"` for a single job.
 - **`--space <name-or-id>`:** Attaches `herdr.space=<id>` so the agent appears in that
   Herdr space even if Herdr.app is closed when cron fires.
 
@@ -101,7 +101,7 @@ herdr-cron send --label cron.role=triage --wait "Summarize open PRs"
 ```toml
 crontab = "crontab"
 timezone = "America/Chicago"
-wake_mode = "wait"              # "wait" (default) or "open"
+fresh_mode = "wait"              # "wait" (default) or "open"
 
 [spaces]
 work = "sp2a3e089871ad2f6351e351596bbca352"

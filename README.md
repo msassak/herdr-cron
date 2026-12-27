@@ -76,11 +76,11 @@ If you'd rather an agent do the work for you, point them at `herdr-cron --skill`
 ### Scheduling agents
 
 herdr-cron's core value prop is making it easy to schedule agents by leveraging herdr core. It includes two helper subcommands that encapsulate
-common `hc` usage patterns for working with agents: `wake` and `send`. Use these two in your crontab (or directly from a shell) to drive agents:
+common `hc` usage patterns for working with agents: `fresh` and `send`. Use these two in your crontab (or directly from a shell) to drive agents:
 
-- **`herdr-cron wake`** starts a **new** agent/terminal for each run (from an `hc` template or command).
+- **`herdr-cron fresh`** starts a **new** agent/terminal for each run (from an `hc` template or command).
   - **Context:** fresh every time.
-  - **Lifecycle:** waits, records output in `history`, and cleans up on `done`/`idle` by default (`wake_mode = "wait"`, keeping it open if `blocked`/`error`), or leaves the new tab open (`--detach` / `wake_mode = "open"`).
+  - **Lifecycle:** waits, records output in `history`, and cleans up on `done`/`idle` by default (`fresh_mode = "wait"`, keeping it open if `blocked`/`error`), or leaves the new tab open (`--detach` / `fresh_mode = "open"`).
   - **Use cases:** periodic independent tasks where you want a clean context—morning commit review, nightly audit, scheduled report, one-shot `pi -p` checks.
 
 - **`herdr-cron send`** messages an **existing** long-lived agent in place.
@@ -88,11 +88,11 @@ common `hc` usage patterns for working with agents: `wake` and `send`. Use these
   - **Lifecycle:** targets an open terminal (`--agent`, `--space`, `--label`); fails `not_found` if you closed it (unless `--ensure <template>` is passed), and never `--force`s a `blocked` agent.
   - **Use cases:** ongoing roles you keep open in a space—CI/triage monitor ("recheck CI and only flag *new* failures"), PR watcher, or periodic nudges to an active work agent.
 
-**Rule of thumb:** clean slate per run → `wake`; ongoing memory/continuity → `send`.
+**Rule of thumb:** clean slate per run → `fresh`; ongoing memory/continuity → `send`.
 
 ```cron
 # name: Morning commit review
-0 8 * * 1-5 herdr-cron wake --template reviewer --space work --cwd /Users/you/repo "Review yesterday's commits"
+0 8 * * 1-5 herdr-cron fresh --template reviewer --space work --cwd /Users/you/repo "Review yesterday's commits"
 
 # name: CI triage nudge
 */30 * * * * herdr-cron send --space work --agent triage "Check CI failures and summarize"
@@ -140,7 +140,7 @@ cwd       = "/Users/you/Work"        # Job CWD, default: your home directory, ca
 state_dir = "/Users/you/cron-state"  # Where cron state is stored, default: $XDG_STATE_HOME/herdr-cron or ~/.local/state/herdr-cron
 timezone  = "America/New_York"       # Cron timezone, default: TZ or system timezone
 hc        = "/absolute/path/to/hc"   # Which hc to use, default: `which hc` on PATH
-wake_mode = "wait"                   # Agent wake mode, default: "wait"
+fresh_mode = "wait"                   # Agent fresh mode, default: "wait"
 
 [spaces]
 work = "sp2a3e089871ad2f6351e351596bbca352" # Map friendly names to Herdr space IDs for offline resolution
@@ -162,7 +162,7 @@ Run `daemon restart` to pick up changes to `config.toml`. It checks the crontab 
 
 ### Runs and recovery
 
-- Different jobs may run concurrently. A job is skipped if its previous terminal is still live (non-waiting commands like `wake --detach` or `send` without `--wait` exit immediately, so they do not block later ticks). Missed runs (for example while the machine is asleep or the scheduler is stopped) are skipped and not caught up when it wakes. If Core cannot be reached, dispatch pauses until it can inspect existing runs again.
+- Different jobs may run concurrently. A job is skipped if its previous terminal is still live (non-waiting commands like `fresh --detach` or `send` without `--wait` exit immediately, so they do not block later ticks). Missed runs (for example while the machine is asleep or the scheduler is stopped) are skipped and not caught up when it wakes. If Core cannot be reached, dispatch pauses until it can inspect existing runs again.
 - State lives in `$XDG_STATE_HOME/herdr-cron` or `~/.local/state/herdr-cron`. Use `--state-dir` for an independent schedule and keep it pointed at the same Core session when restarting. `serve` holds an exclusive OS file lock on `serve.lock` in that directory. A second supervisor exits with an error. The OS releases the lock when the supervisor exits, even after a crash.
 - The supervisor records each launch before asking Core to start the job. On restart, it matches labelled terminals to the ledger. A launch that may have happened but cannot be confirmed is marked `unknown`, never reissued.
 - Supervisor logs go to stderr and prefix each line with a UTC timestamp, `herdr-cron`, and a level. Run messages show the command, scheduled time (UTC), terminal ID, and exit status. Job output stays in `history`. For manual `serve`, set `RUST_LOG` to change the default level (`info`).
