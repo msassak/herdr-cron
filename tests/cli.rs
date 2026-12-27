@@ -869,13 +869,69 @@ fn wake_and_send_work_against_real_core() -> anyhow::Result<()> {
         .args(["wait", "--json", "--timeout", "10", &listener_id])
         .output()?;
     assert!(waited.status.success(), "{waited:?}");
+    let wait_live: serde_json::Value = serde_json::from_slice(&waited.stdout)?;
+    let wait_fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/hc-wait.json"))?;
+    assert_same_object_keys("hc-wait.json", &wait_fixture, &wait_live);
+
     let read_out = Command::new(&private.0)
         .args(["read", "--lines", "20", &listener_id])
         .output()?;
     let read_text = String::from_utf8(read_out.stdout)?;
     assert!(read_text.contains("GOT:hello-from-cron"), "{read_text}");
 
-    // 3. send to a missing agent maps real hc exit 3 to kind=not_found.
+    // 3. Bare `send --agent poet` resolves a Herdr.app-shaped terminal (name: null, where: "cron-test / poet").
+    let tab_run = Command::new(&private.0)
+        .args([
+            "run",
+            "--bg",
+            "--json",
+            "--outlive-parent",
+            "--no-parent",
+            "--label",
+            "herdr.space=sp123abc",
+            "--label",
+            "where=cron-test / poet",
+            "--label",
+            "role=bard",
+            "--",
+            "/bin/sh",
+            "-c",
+            "read -r a; read -r b; echo BARD:$a:$b",
+        ])
+        .output()?;
+    assert!(tab_run.status.success(), "{tab_run:?}");
+    let tab_json: serde_json::Value = serde_json::from_slice(&tab_run.stdout)?;
+    let tab_id = tab_json["address"].as_str().unwrap().to_owned();
+
+    let bare_sent = cli(&home)
+        .env("HERDR_CRON_HC", &wrapper)
+        .args(["send", "--json", "--agent", "poet", "line1"])
+        .output()?;
+    assert!(bare_sent.status.success(), "{bare_sent:?}");
+    let bare_json: serde_json::Value = serde_json::from_slice(&bare_sent.stdout)?;
+    assert_eq!(bare_json["terminal"], tab_id);
+
+    // 4. `send --label role=bard` resolves by custom label.
+    let label_sent = cli(&home)
+        .env("HERDR_CRON_HC", &wrapper)
+        .args(["send", "--json", "--label", "role=bard", "line2"])
+        .output()?;
+    assert!(label_sent.status.success(), "{label_sent:?}");
+    let label_json: serde_json::Value = serde_json::from_slice(&label_sent.stdout)?;
+    assert_eq!(label_json["terminal"], tab_id);
+
+    let tab_waited = Command::new(&private.0)
+        .args(["wait", "--json", "--timeout", "10", &tab_id])
+        .output()?;
+    assert!(tab_waited.status.success(), "{tab_waited:?}");
+    let tab_read = Command::new(&private.0)
+        .args(["read", "--lines", "20", &tab_id])
+        .output()?;
+    let tab_text = String::from_utf8(tab_read.stdout)?;
+    assert!(tab_text.contains("BARD:line1:line2"), "{tab_text}");
+
+    // 5. send to a missing agent maps real hc exit 3 to kind=not_found.
     let missing = cli(&home)
         .env("HERDR_CRON_HC", &wrapper)
         .args(["send", "--json", "--agent", "no-such-agent", "hi"])
@@ -884,7 +940,59 @@ fn wake_and_send_work_against_real_core() -> anyhow::Result<()> {
     let missing_err: serde_json::Value = serde_json::from_slice(&missing.stderr)?;
     assert_eq!(missing_err["error"]["kind"], "not_found");
 
-    // 4. wake --wait captures output and cleans up the terminal on completion.
+    // 6. Real hc template (emitting OSC 7501 idle readiness) + `send --ensure` + `wake --template`.
+    let tpl_dir = dir.path().join("config/herdr-core/templates");
+    fs::create_dir_all(&tpl_dir)?;
+    let fake_agent = dir.path().join("fake-agent.sh");
+    fs::write(
+        &fake_agent,
+        "#!/bin/sh\nprintf '\\033]7501;state=idle\\007'\nread -r line\nprintf '\\033]7501;state=done\\007'\necho \"TPL:$line\"\n",
+    )?;
+    fs::set_permissions(&fake_agent, fs::Permissions::from_mode(0o700))?;
+    fs::write(
+        tpl_dir.join("echo-tpl.md"),
+        format!(
+            "---\nname: echo-tpl\ndescription: Fake OSC 7501 agent\ncommand: {}\n---\nEcho template.\n",
+            fake_agent.display()
+        ),
+    )?;
+    let ensured = cli(&home)
+        .env("HERDR_CRON_HC", &wrapper)
+        .args([
+            "send",
+            "--json",
+            "--space",
+            "work",
+            "--agent",
+            "respawned",
+            "--ensure",
+            "echo-tpl",
+            "hello-template",
+        ])
+        .output()?;
+    assert!(ensured.status.success(), "{ensured:?}");
+    let ensured_json: serde_json::Value = serde_json::from_slice(&ensured.stdout)?;
+    assert_eq!(ensured_json["spawned"], true);
+    assert_eq!(ensured_json["space"], "sp123abc");
+
+    let woke_tpl = cli(&home)
+        .env("HERDR_CRON_HC", &wrapper)
+        .args([
+            "wake",
+            "--json",
+            "--template",
+            "echo-tpl",
+            "--space",
+            "work",
+            "hello-wake",
+        ])
+        .output()?;
+    assert!(woke_tpl.status.success(), "{woke_tpl:?}");
+    let woke_tpl_json: serde_json::Value = serde_json::from_slice(&woke_tpl.stdout)?;
+    assert_eq!(woke_tpl_json["space"], "sp123abc");
+    assert_eq!(woke_tpl_json["mode"], "open");
+
+    // 7. wake --wait captures output and cleans up the terminal on completion.
     let synced = cli(&home)
         .env("HERDR_CRON_HC", &wrapper)
         .args([
@@ -913,6 +1021,197 @@ fn wake_and_send_work_against_real_core() -> anyhow::Result<()> {
         .args(["get", "--json", synced_json["terminal"].as_str().unwrap()])
         .output()?;
     assert_eq!(gone.status.code(), Some(3), "{gone:?}");
+    Ok(())
+}
+
+fn assert_same_object_keys(label: &str, expected: &serde_json::Value, actual: &serde_json::Value) {
+    use std::collections::BTreeSet;
+
+    let exp = expected
+        .as_object()
+        .unwrap_or_else(|| panic!("{label}: expected fixture to be a JSON object"));
+    let act = actual
+        .as_object()
+        .unwrap_or_else(|| panic!("{label}: expected live output to be a JSON object"));
+    let exp_keys: BTreeSet<&str> = exp.keys().map(String::as_str).collect();
+    let act_keys: BTreeSet<&str> = act.keys().map(String::as_str).collect();
+    let missing: Vec<_> = exp_keys.difference(&act_keys).copied().collect();
+    let added: Vec<_> = act_keys.difference(&exp_keys).copied().collect();
+    assert!(
+        missing.is_empty() && added.is_empty(),
+        "{label} drifted from live output! missing={missing:?}, added={added:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires installed hc and running Herdr.app"]
+fn fixtures_match_live_hc_schema_and_herdr_app() -> anyhow::Result<()> {
+    // 1. Verify `hc schema` still defines every field our wire types depend on.
+    let schema_out = Command::new("hc").arg("schema").output()?;
+    assert!(
+        schema_out.status.success(),
+        "hc schema failed: {schema_out:?}"
+    );
+    let schema: serde_json::Value = serde_json::from_slice(&schema_out.stdout)?;
+    let schemas = schema["components"]["schemas"].as_object().unwrap();
+
+    for (name, fields) in [
+        ("ListResult", &["terminals", "hidden_finished"][..]),
+        (
+            "Terminal",
+            &[
+                "address",
+                "labels",
+                "state",
+                "exit_code",
+                "signal",
+                "finished_ms",
+                "name",
+                "status",
+            ][..],
+        ),
+        ("RunResult", &["address", "first_message"][..]),
+        (
+            "WaitResult",
+            &["terminal", "ended", "reason", "status", "exit_code"][..],
+        ),
+        ("SendResult", &["status", "turn"][..]),
+    ] {
+        let props = schemas[name]["properties"]
+            .as_object()
+            .unwrap_or_else(|| panic!("hc schema missing {name}.properties"));
+        for field in fields {
+            assert!(
+                props.contains_key(*field),
+                "hc schema {name} no longer defines `{field}`"
+            );
+        }
+    }
+
+    // 2. Verify `herdr-app ls` (must be running; fails if not) matches `herdr-app-ls.json` key shape.
+    let app_out = Command::new("herdr-app").arg("ls").output()?;
+    assert!(
+        app_out.status.success(),
+        "herdr-app ls failed (is Herdr.app running?): {app_out:?}"
+    );
+    let live_app: serde_json::Value = serde_json::from_slice(&app_out.stdout)?;
+    let fixture_app: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/herdr-app-ls.json"))?;
+    assert_same_object_keys("herdr-app-ls.json root", &fixture_app, &live_app);
+
+    let live_spaces = live_app["spaces"].as_array().unwrap();
+    assert!(
+        !live_spaces.is_empty(),
+        "herdr-app ls returned no spaces; open at least one space to verify schema"
+    );
+    assert_same_object_keys(
+        "herdr-app-ls.json spaces[0]",
+        &fixture_app["spaces"][0],
+        &live_spaces[0],
+    );
+    if let Some(live_tab) = live_spaces
+        .iter()
+        .filter_map(|s| s["tabs"].as_array()?.first())
+        .next()
+    {
+        assert_same_object_keys(
+            "herdr-app-ls.json tabs[0]",
+            &fixture_app["spaces"][0]["tabs"][0],
+            live_tab,
+        );
+        if let Some(live_term) = live_tab["terminals"].as_array().and_then(|t| t.first()) {
+            assert_same_object_keys(
+                "herdr-app-ls.json terminals[0]",
+                &fixture_app["spaces"][0]["tabs"][0]["terminals"][0],
+                live_term,
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn events_json_once_detects_run_changed() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = tempfile::tempdir()?;
+    let config = home.path().join(".config/herdr-cron");
+    let state_dir = home.path().join(".local/state/herdr-cron");
+    fs::create_dir_all(&config)?;
+    fs::create_dir_all(&state_dir)?;
+    fs::write(config.join("config.toml"), "timezone = \"UTC\"\n")?;
+    fs::write(config.join("crontab"), "0 9 * * * echo one\n")?;
+    let hc = home.path().join("hc");
+    fs::write(&hc, "#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(&hc, fs::Permissions::from_mode(0o700))?;
+
+    let db = rusqlite::Connection::open(state_dir.join("runs.sqlite3"))?;
+    db.execute_batch(
+        "CREATE TABLE runs (
+            job_id TEXT NOT NULL,
+            scheduled INTEGER NOT NULL,
+            command TEXT NOT NULL,
+            state TEXT NOT NULL,
+            terminal TEXT,
+            started INTEGER,
+            finished INTEGER,
+            exit_code INTEGER,
+            signal INTEGER,
+            output TEXT,
+            detail TEXT,
+            PRIMARY KEY (job_id, scheduled)
+        );",
+    )?;
+
+    let child = cli(home.path())
+        .env("HERDR_CRON_HC", &hc)
+        .args(["events", "--json", "--once", "--timeout", "5"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    db.execute(
+        "INSERT INTO runs VALUES ('job1', 1776000000, 'echo one', 'succeeded', 't1', 1776000001, 1776000002, 0, NULL, 'one\n', NULL)",
+        [],
+    )?;
+    drop(db);
+
+    let out = child.wait_with_output()?;
+    assert!(out.status.success(), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    let event: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(event["event"], "run_changed");
+    assert!(event["timestamp"].as_str().unwrap().ends_with('Z'));
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn doctor_warns_about_unverified_spaces_when_herdr_app_is_unavailable() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = tempfile::tempdir()?;
+    let config = home.path().join(".config/herdr-cron");
+    fs::create_dir_all(&config)?;
+    fs::write(
+        config.join("config.toml"),
+        "timezone = \"UTC\"\n\n[spaces]\nwork = \"sp11111111111111111111111111111111\"\n",
+    )?;
+    fs::write(config.join("crontab"), "* * * * * echo hi\n")?;
+    let hc = home.path().join("hc");
+    fs::write(&hc, "#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(&hc, fs::Permissions::from_mode(0o700))?;
+
+    let result = cli(home.path())
+        .env("HERDR_CRON_HC", &hc)
+        .env("PATH", "/nonexistent")
+        .arg("doctor")
+        .output()?;
+    let report = String::from_utf8(result.stdout)?;
+    assert!(
+        report.contains("[spaces] has 1 mapping(s) that could not be verified"),
+        "{report}"
+    );
     Ok(())
 }
 

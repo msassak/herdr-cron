@@ -1,0 +1,30 @@
+{
+  "spaces": [
+    {
+      "id": "sp11111111111111111111111111111111",
+      "name": "cron-test",
+      "folder": "/tmp/work",
+      "machine": null,
+      "active": true,
+      "tabs": [
+        {
+          "id": "tb11111111111111111111111111111111",
+          "name": "poet",
+          "active": true,
+          "settled": false,
+          "terminals": [
+            {
+              "terminal": "t1a",
+              "pane": "p11111111111111111111111111111111",
+              "status": "idle",
+              "app": "pi",
+              "name": null,
+              "sub_agents": []
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "recent": []
+}

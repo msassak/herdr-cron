@@ -613,4 +613,38 @@ mod tests {
                 .unwrap();
         assert_eq!(launch.address, "t2");
     }
+
+    #[test]
+    fn checked_in_hc_fixtures_deserialize_into_wire_types() {
+        let ls: LiveListResponse =
+            serde_json::from_str(include_str!("../tests/fixtures/hc-ls.json")).unwrap();
+        assert_eq!(ls.terminals.len(), 2);
+        assert_eq!(
+            ls.terminals[0].where_label.as_deref(),
+            Some("cron-test / poet")
+        );
+        assert_eq!(ls.terminals[0].name, None);
+        assert_eq!(ls.terminals[1].name.as_deref(), Some("triage"));
+
+        let get: TerminalWire =
+            serde_json::from_str(include_str!("../tests/fixtures/hc-get.json")).unwrap();
+        let terminal = Terminal::try_from(get).unwrap();
+        assert_eq!(terminal.address, "t1a");
+        assert_eq!(terminal.occurrence, "job1:1776000000");
+        assert!(!terminal.finished);
+
+        let run: AgentLaunchWire =
+            serde_json::from_str(include_str!("../tests/fixtures/hc-run.json")).unwrap();
+        assert_eq!(run.address, "t1a");
+        assert_eq!(run.first_message.map(|m| m.sent), Some(true));
+
+        let wait: WaitWire =
+            serde_json::from_str(include_str!("../tests/fixtures/hc-wait.json")).unwrap();
+        assert!(wait.ended);
+        assert_eq!(wait.exit_code, Some(0));
+
+        let send: SendWire =
+            serde_json::from_str(include_str!("../tests/fixtures/hc-send.json")).unwrap();
+        assert_eq!(send.status.as_deref(), Some("idle"));
+    }
 }

@@ -1,0 +1,22 @@
+{
+  "hidden_finished": 0,
+  "terminals": [
+    {
+      "address": "t1a",
+      "agent": "pi",
+      "cwd": "/tmp/work",
+      "state": "live",
+      "status": "idle",
+      "turn": 0,
+      "where": "cron-test / poet"
+    },
+    {
+      "address": "t2b",
+      "agent": "sh",
+      "cwd": "/tmp/work",
+      "name": "triage",
+      "state": "live",
+      "turn": 1
+    }
+  ]
+}

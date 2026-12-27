@@ -1,0 +1,16 @@
+{
+  "address": "t1a",
+  "argv": ["/bin/sh", "-c", "echo hi"],
+  "cols": 200,
+  "created_ms": 1798330632861,
+  "cwd": "/tmp/work",
+  "first_message": {
+    "sent": true
+  },
+  "labels": {
+    "herdr.space": "sp11111111111111111111111111111111"
+  },
+  "rows": 120,
+  "screen": "exact",
+  "state": "live"
+}

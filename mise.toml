@@ -30,5 +30,5 @@ description = "Run unit, CLI, and end-to-end tests"
 run = "cargo test --locked -- --include-ignored"
 
 [tasks.mod-check]
-description = "Check the Herdr app mod with herdr-app check"
-run = "herdr-app check mod/mods/herdr-cron"
+description = "Check the Herdr app mod and run its JS unit tests"
+run = "node --test mod/tests/pure.test.mjs && herdr-app check mod/mods/herdr-cron"

@@ -179,5 +179,10 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0], local("sp1", "cron"));
         assert_eq!(parsed[1].machine.as_deref(), Some("box"));
+
+        let fixture = parse_app_ls(include_bytes!("../tests/fixtures/herdr-app-ls.json")).unwrap();
+        assert_eq!(fixture.len(), 1);
+        assert_eq!(fixture[0].name, "cron-test");
+        assert!(is_space_id(&fixture[0].id));
     }
 }
