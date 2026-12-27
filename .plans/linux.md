@@ -1,6 +1,6 @@
-# Linux support: `systemd --user`, `doctor`, `status`, and local evaluation
+# Linux support: `systemd --user`, `doctor`, `status`, and symmetric testing
 
-Goal: bring Linux to feature parity with macOS—managed per-user login service (`daemon`), `doctor`, real `status`/`events` (so the Herdr app mod works identically), Linux-aware `uninstall.sh`, and repeatable local + CI testing.
+Goal: make macOS and Linux first-class, symmetric peers—managed per-user login service (`daemon`), `doctor`, real `status`/`events` (so the Herdr app mod works identically), OS-symmetric `uninstall.sh`, and symmetric `mise` test tasks running locally on macOS and in an OrbStack Linux VM.
 
 ## What already works on Linux
 
@@ -25,55 +25,48 @@ Goal: bring Linux to feature parity with macOS—managed per-user login service 
 
 ## Design
 
-Keep unit generation, ownership verification, `systemctl` output parsing, and state transitions pure behind an injectable `Systemctl` trait (matching `Launchd` in `src/daemon.rs`), so all Linux service logic is unit-tested on macOS too.
+### 1. Symmetric Rust modules
+- **`src/daemon/`:**
+  - `src/daemon/mod.rs`: shared `AgentSpec`, `Inspection`, `Startup`, `Runtime`, `Stop`, `build_output_dir`, and platform dispatch.
+  - `src/daemon/macos.rs` and `src/daemon/linux.rs`: equal peers. Pure unit/plist rendering, SHA-256 ownership checks, `launchctl`/`systemctl` parsing, and scripted-fake state machines (`FakeLaunchd`, `FakeSystemctl`) compile and unit-test on **both** OSes—only the thin OS exec boundary is `#[cfg(target_os)]`-gated.
+- **`src/doctor.rs`:**
+  - Platform-neutral core (config, crontab, cwd, state dir, log dir, `[spaces]`, `hc`, Core socket) + symmetric OS checks (`launchd` on macOS, `systemd --user` + `loginctl` linger on Linux).
+- **`src/main.rs`, `src/output.rs`, `src/events.rs`:**
+  - Enable `Command::Doctor` and `Command::Daemon` on both macOS and Linux.
+  - Wire `status` and `events` to `daemon::inspect` on both OSes (falling back to `unmanaged` only when `systemd --user` is absent on Linux).
+- **`scripts/uninstall.sh`:**
+  - `case "$(uname -s)"` with `Darwin` (`launchctl` + `~/Library/Logs/herdr-cron`) and `Linux` (`systemctl --user` + XDG logs) as equal branches.
 
-1. **`src/daemon/` module split:**
-   - `src/daemon/mod.rs`: shared `AgentSpec`, `Inspection`, `Startup`, `Runtime`, `Stop`, `build_output_dir`, and platform dispatch (`#[cfg(target_os = "macos")]` → `macos.rs`, `#[cfg(target_os = "linux")]` → `linux.rs`).
-   - `src/daemon/macos.rs`: existing LaunchAgent implementation (unchanged behavior).
-   - `src/daemon/linux.rs`: `systemd --user` unit rendering, SHA-256 marker verification, `systemctl --user show` parsing (`ActiveState`, `SubState`, `UnitFileState`, `MainPID`, `ExecMainStatus`), `install` (`daemon-reload`, `enable --now`, or restart if unit changed), `restart`, `stop`, `uninstall` (`disable --now`, remove managed unit, `daemon-reload`), and `inspect`.
-2. **`src/doctor.rs` (remove macOS-only gate):**
-   - Compile on `#[cfg(any(target_os = "macos", target_os = "linux"))]` (or `cfg(unix)`).
-   - Reuse all config, crontab, cwd, state dir, log dir, `[spaces]`, `hc`, and Core socket checks.
-   - Add Linux `loginctl` linger check (warning if `Linger=no`, unverifiable if `loginctl` unavailable).
-3. **`src/main.rs`, `src/output.rs`, `src/events.rs`:**
-   - Enable `Command::Doctor` and `Command::Daemon` on Linux.
-   - Wire `status` and `events` to `daemon::inspect` on Linux (falling back to `unmanaged` only when `systemd --user` is absent).
-4. **`scripts/uninstall.sh`:**
-   - Branch on `uname -s`: keep `launchctl` + `~/Library/Logs/herdr-cron` on `Darwin`; on `Linux`, disable/stop/remove the managed `herdr-cron.service` via `systemctl --user`.
-5. **CI (`.github/workflows/ci.yml`):**
-   - **On every PR (`macos-latest` + `ubuntu-latest` matrix):**
-     - `cargo fmt --check`
-     - `cargo clippy --locked --all-targets -- -D warnings`
-     - `cargo test --locked` (all unit tests—including both `daemon::macos` and `daemon::linux` scripted fakes—and all fast CLI tests + checked-in wire fixture tests)
-     - `cargo test --locked --test cli serve_reloads_a_valid_crontab_and_warns_until_an_invalid_one_is_fixed -- --ignored` (fake-`hc` reload e2e, ~15 s, works headless on both OSes)
-     - `node --test mod/tests/pure.test.mjs` (mod pure JS unit tests)
-     - `shellcheck scripts/install.sh scripts/uninstall.sh` (catches macOS vs Linux shell portability bugs)
-   - **Optional / scheduled real-Core CI job:** install `hc` on `ubuntu-latest` + `macos-latest` and run `real_core_recovers_and_collects_two_runs` and `fresh_and_send_work_against_real_core` (kept separate or scheduled so PRs aren't blocked by external download hiccups).
-   - **Stays local only (cannot run on headless GitHub runners):**
-     - `fixtures_match_live_hc_schema_and_herdr_app` and `herdr-app check` (require a running GUI `Herdr.app`).
-     - Live `launchctl` (needs Aqua GUI session) and live `systemd --user` (needs user D-Bus session—covered locally via OrbStack VM).
+### 2. Symmetric `mise.toml` test tasks
+Separate **test kind** from **platform**—no OS privileged as the unnamed default, and zero duplicated test commands:
 
-## Local evaluation on macOS
+| Kind | Current host | macOS | Linux | Both |
+|---|---|---|---|---|
+| Unit + CLI + clippy | `test` | `test:macos` | `test:linux` | `test:all` |
+| E2E | `e2e` | `e2e:macos` | `e2e:linux` | `e2e:all` |
+| Full (unit + CLI + e2e + mod) | `verify` | `verify:macos` | `verify:linux` | `verify:all` |
 
-1. **Pure unit tests on macOS:** compile and test `daemon::linux` unit generation, SHA-256 ownership checks, `systemctl show` parsing, and scripted `FakeSystemctl` install/restart/stop/uninstall flows natively via `cargo test --locked`.
-2. **Real Linux VM via OrbStack (`orb` / `orbctl`):**
-   - Create a lightweight VM with real `systemd --user` and `loginctl`:
-     ```sh
-     orb create ubuntu herdr-cron-linux
-     ```
-   - Inside the VM (repo is auto-mounted at `/Users/msassak/Work/herdr-cron`):
-     - Build and run `cargo test --locked` and `cargo clippy --locked --all-targets -- -D warnings`.
-     - Install Linux `herdr-core` (`hc`) and run `mise run tests-e2e`.
-     - Run full live lifecycle: `herdr-cron init` → `daemon install` → `doctor` → `status --json` → `events --json --once` → `daemon stop` → `daemon restart` → `daemon uninstall`.
-     - Verify `doctor` warns when `Linger=no` and clears after `sudo loginctl enable-linger $USER`.
-3. **Clean container check (optional):** `docker run` with `rust:latest` to verify non-systemd Linux fallback (`status --json` reports `unmanaged`, `cargo test --locked` passes).
+- Bare `test` / `e2e` / `verify` always run natively on the current host.
+- `*:macos` runs natively on macOS (fails clearly if invoked on Linux).
+- `*:linux` runs natively on Linux, or delegates to the OrbStack VM (`orb -m herdr-cron-linux ... CARGO_TARGET_DIR=target-linux mise run <kind>`) when invoked from macOS.
+- `*:all` runs `*:macos` and `*:linux`.
+- Add `/target-linux` to `.gitignore` so macOS `target/` and Linux `target-linux/` never thrash each other.
+- `linux:setup` (via `scripts/linux-vm.sh`) bootstraps the `herdr-cron-linux` OrbStack Ubuntu VM (Rust/mise, Linux `hc`, `systemd --user`).
+
+### 3. Test split
+- **Cross-platform unit tests:** both `daemon::macos::tests` and `daemon::linux::tests` run on every `cargo test --locked` on both macOS and Linux.
+- **Split live fixture drift tests:**
+  - `hc_schema_matches_wire_types` runs in `e2e` on **both** macOS and Linux (only needs `hc`).
+  - `herdr_app_ls_matches_fixture` runs in `e2e` on macOS (hard-fails if `Herdr.app` is not running).
+- **Live `systemd --user` e2e test (`#[cfg(target_os = "linux")]`, `#[ignore]`):** inside the dedicated `herdr-cron-linux` OrbStack VM, exercises real `daemon install` → `status --json` → `doctor` → `daemon stop` → `daemon restart` → `daemon uninstall`.
 
 ## Order of work
 
-1. **Branch 1 (`linux-daemon`):** move `nix` to `cfg(unix)`, split `src/daemon/` into `mod.rs` + `macos.rs` + `linux.rs` with full unit tests (compilable and testable on macOS), wire `doctor`/`status`/`events`/`main.rs`, update `scripts/uninstall.sh`.
-2. **Branch 2 (`linux-verify-ci`):** verify live in OrbStack Ubuntu VM (`systemd --user` + `hc` e2e), update `README.md` / `SKILL.md`, and add GitHub Actions macOS + Linux CI workflow.
+1. **Branch 1 (`linux-daemon`):** move `nix` to `cfg(unix)`, split `src/daemon/` into `mod.rs` + `macos.rs` + `linux.rs` with full cross-platform unit tests, wire `doctor`/`status`/`events`/`main.rs`, update `scripts/uninstall.sh`.
+2. **Branch 2 (`linux-testing`):** add symmetric `mise.toml` tasks (`test`/`e2e`/`verify` × `:macos`/`:linux`/`:all`), split fixture drift tests, add `scripts/linux-vm.sh` + live `systemd --user` e2e test, verify `mise run verify:all`, and update `README.md` / `SKILL.md`.
 
 ## Out of scope
 
+- GitHub Actions CI (deferred until needed).
 - Windows support.
 - Non-systemd init systems (OpenRC, runit, sysvinit) beyond manual `serve` + `unmanaged` status.
