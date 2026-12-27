@@ -1315,7 +1315,17 @@ mod tests {
 
         let listener = UnixListener::bind(&sock).unwrap();
         drop(listener);
-        assert_eq!(probe_core(&with(&sock)), CoreProbe::Refused(sock.clone()));
+        // Under parallel `cargo test`, another thread's in-flight `fork`→`exec` can briefly
+        // hold an `O_CLOEXEC` duplicate of the listening socket FD until `exec` completes.
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        let refused = loop {
+            let probe = probe_core(&with(&sock));
+            if probe == CoreProbe::Refused(sock.clone()) || std::time::Instant::now() >= deadline {
+                break probe;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(refused, CoreProbe::Refused(sock.clone()));
         let file = tmp.path().join("f");
         fs::write(&file, "").unwrap();
         assert_eq!(probe_core(&with(&file)), CoreProbe::NotSocket(file));

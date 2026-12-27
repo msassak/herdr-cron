@@ -422,7 +422,19 @@ mod tests {
         let lock = serve_lock(dir.path())?;
         assert!(serve_lock(dir.path()).is_err());
         drop(lock);
-        assert!(serve_lock(dir.path()).is_ok());
+        // Under parallel `cargo test`, another thread's in-flight `fork`→`exec` can briefly
+        // hold an `O_CLOEXEC` duplicate of the lock FD until `exec` completes.
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        loop {
+            if serve_lock(dir.path()).is_ok() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "serve_lock was not released after closing lock file"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         Ok(())
     }
 }
