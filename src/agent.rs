@@ -233,6 +233,31 @@ fn tab_name(where_label: &str) -> Option<&str> {
     where_label.rsplit_once(" / ").map(|(_, tab)| tab)
 }
 
+fn narrow_to_single_agent(matches: Vec<LiveTerminalBrief>) -> Vec<LiveTerminalBrief> {
+    if matches.len() <= 1 {
+        return matches;
+    }
+    let agents: Vec<_> = matches
+        .iter()
+        .filter(|t| t.status.is_some())
+        .cloned()
+        .collect();
+    if agents.len() == 1 { agents } else { matches }
+}
+
+fn ambiguous_error(many: &[LiveTerminalBrief]) -> CliError {
+    let addrs: Vec<&str> = many.iter().map(|t| t.address.as_str()).collect();
+    CliError::new(
+        ErrorKind::Config,
+        anyhow!(
+            "multiple live terminals match ({}); disambiguate with --space, a unique `hc` --name, \
+             or a label (`hc label {} role=<name>` + `--label role=<name>`)",
+            addrs.join(", "),
+            addrs[0]
+        ),
+    )
+}
+
 fn resolve_target(
     core: &impl AgentCore,
     req: &SendRequest,
@@ -244,7 +269,26 @@ fn resolve_target(
         ));
     }
     if req.labels.is_empty() && req.space.is_none() {
-        return Ok(req.agent.clone());
+        let name = req.agent.as_deref().unwrap();
+        if let Ok(live) = core.list_live_by_labels(&[]) {
+            if live
+                .iter()
+                .any(|t| t.name.as_deref() == Some(name) || t.address == name)
+            {
+                return Ok(Some(name.to_owned()));
+            }
+            let by_tab = narrow_to_single_agent(
+                live.into_iter()
+                    .filter(|t| t.where_label.as_deref().and_then(tab_name) == Some(name))
+                    .collect(),
+            );
+            match by_tab.as_slice() {
+                [] => {}
+                [only] => return Ok(Some(only.address.clone())),
+                many => return Err(ambiguous_error(many)),
+            }
+        }
+        return Ok(Some(name.to_owned()));
     }
 
     let mut query_labels = req.labels.clone();
@@ -259,31 +303,11 @@ fn resolve_target(
                 || t.where_label.as_deref().and_then(tab_name) == Some(name.as_str())
         });
     }
-    if matches.len() > 1 {
-        let agents: Vec<_> = matches
-            .iter()
-            .filter(|t| t.status.is_some())
-            .cloned()
-            .collect();
-        if agents.len() == 1 {
-            matches = agents;
-        }
-    }
+    let matches = narrow_to_single_agent(matches);
     match matches.as_slice() {
         [] => Ok(None),
         [only] => Ok(Some(only.address.clone())),
-        many => {
-            let addrs: Vec<&str> = many.iter().map(|t| t.address.as_str()).collect();
-            Err(CliError::new(
-                ErrorKind::Config,
-                anyhow!(
-                    "multiple live terminals match ({}); disambiguate with a unique `hc` --name \
-                     or a label (`hc label {} role=<name>` + `--label role=<name>`)",
-                    addrs.join(", "),
-                    addrs[0]
-                ),
-            ))
-        }
+        many => Err(ambiguous_error(many)),
     }
 }
 
@@ -584,6 +608,14 @@ mod tests {
             cwd: None,
         };
         let report = send(&core, &req).unwrap();
+        assert_eq!(report.terminal, "t15j");
+
+        // Bare --agent without --space also resolves unique Herdr tab name.
+        let bare_req = SendRequest {
+            space: None,
+            ..req.clone()
+        };
+        let report = send(&core, &bare_req).unwrap();
         assert_eq!(report.terminal, "t15j");
 
         // Two agents in the same tab: refuse to guess and report disambiguation hint.
