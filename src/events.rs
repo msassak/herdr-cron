@@ -3,10 +3,8 @@
 //! Diffs pure `Observation` snapshots of daemon state, config/crontab bytes,
 //! and recent ledger runs so callers never need to watch internal files.
 
-#[cfg(target_os = "macos")]
-use crate::daemon;
 use crate::{
-    config, ledger,
+    config, daemon, ledger,
     output::{StatusReport, StatusRuntime, StatusStartup, utc_rfc3339},
 };
 use anyhow::Result;
@@ -182,21 +180,13 @@ fn observe_runs(state_dir: &Path) -> Vec<RunFingerprint> {
         .collect()
 }
 
-fn observe_system(
-    initial: &config::Settings,
-    #[cfg(target_os = "macos")] spec: &daemon::AgentSpec,
-) -> Observation {
+fn observe_system(initial: &config::Settings, spec: &daemon::AgentSpec) -> Observation {
     let current_settings =
         config::Settings::load(config::Overrides::default()).unwrap_or_else(|_| initial.clone());
     let crontab_path = current_settings.crontab.clone();
     let config_bytes = fs::read(&current_settings.config_path).ok();
     let crontab_bytes = fs::read(&crontab_path).ok();
-
-    #[cfg(target_os = "macos")]
     let status = StatusReport::from(daemon::inspect(spec));
-    #[cfg(not(target_os = "macos"))]
-    let status = StatusReport::unmanaged();
-
     let runs = observe_runs(&current_settings.state_dir);
 
     Observation {
@@ -213,7 +203,7 @@ fn observe_system(
 
 pub fn watch(
     settings: &config::Settings,
-    #[cfg(target_os = "macos")] spec: &daemon::AgentSpec,
+    spec: &daemon::AgentSpec,
     options: WatchOptions,
     json: bool,
 ) -> Result<()> {
@@ -225,13 +215,7 @@ pub fn watch(
 
     let mut stdout = io::stdout().lock();
     drive(
-        || {
-            observe_system(
-                settings,
-                #[cfg(target_os = "macos")]
-                spec,
-            )
-        },
+        || observe_system(settings, spec),
         std::thread::sleep,
         Instant::now,
         Utc::now,

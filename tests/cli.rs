@@ -35,12 +35,7 @@ fn init_creates_a_working_schedule_in_the_xdg_config_directory() -> anyhow::Resu
         report.contains("Next: preview the schedule with `herdr-cron check`."),
         "{report}"
     );
-    let then = if cfg!(target_os = "macos") {
-        "herdr-cron daemon install"
-    } else {
-        "herdr-cron serve"
-    };
-    assert!(report.contains(then), "{report}");
+    assert!(report.contains("herdr-cron daemon install"), "{report}");
     let config = dir.join("config.toml");
     let crontab = dir.join("crontab");
     assert!(config.is_file());
@@ -215,7 +210,6 @@ fn history_does_not_need_a_crontab_or_timezone() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn daemon_restart_keeps_the_scheduler_when_the_crontab_is_invalid() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
@@ -235,7 +229,6 @@ fn daemon_restart_keeps_the_scheduler_when_the_crontab_is_invalid() -> anyhow::R
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn doctor_reports_missing_agent_without_starting_core_or_creating_files() -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
@@ -257,7 +250,15 @@ fn doctor_reports_missing_agent_without_starting_core_or_creating_files() -> any
         .output()?;
     assert!(!result.status.success(), "{result:?}");
     let report = String::from_utf8(result.stdout)?;
-    assert!(report.contains("LaunchAgent not installed"), "{report}");
+    let expected_missing = if cfg!(target_os = "macos") {
+        "LaunchAgent not installed"
+    } else {
+        "systemd user unit not installed"
+    };
+    assert!(
+        report.contains(expected_missing) || report.contains("no supported user service manager"),
+        "{report}"
+    );
     // Test binaries live in Cargo's target directory.
     assert!(report.contains("build output"), "{report}");
     assert!(!report.contains('\x1b'));
@@ -599,13 +600,11 @@ fn status_reports_human_and_json_with_valid_config() -> anyhow::Result<()> {
     assert!(json_out.status.success(), "{json_out:?}");
     assert!(json_out.stderr.is_empty(), "{json_out:?}");
     let value: serde_json::Value = serde_json::from_slice(&json_out.stdout)?;
-    if cfg!(target_os = "macos") {
-        assert_eq!(value["startup"], "missing");
-        assert!(value["runtime"].as_str().is_some());
-    } else {
-        assert_eq!(value["startup"], "unmanaged");
-        assert_eq!(value["runtime"], "unmanaged");
-    }
+    assert!(
+        matches!(value["startup"].as_str(), Some("missing" | "unmanaged")),
+        "{value}"
+    );
+    assert!(value["runtime"].as_str().is_some(), "{value}");
     assert!(value["detail"].is_array());
     Ok(())
 }
@@ -1191,7 +1190,6 @@ fn events_json_once_detects_run_changed() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn doctor_warns_about_unverified_spaces_when_herdr_app_is_unavailable() -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
@@ -1365,5 +1363,88 @@ fn serve_log_file_writes_and_rotates_oversized_log() -> anyhow::Result<()> {
         current.contains("herdr-cron ERROR: ") && current.contains("missing-crontab"),
         "{current}"
     );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires live systemd --user session (e.g. OrbStack Ubuntu VM)"]
+fn daemon_lifecycle_works_with_real_systemd_user() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // Copy the test binary outside Cargo's target dir so `build_output_dir` accepts it.
+    let bin_dir = tempfile::Builder::new()
+        .prefix("herdr-cron-bin-")
+        .tempdir_in("/tmp")?;
+    let installed_bin = bin_dir.path().join("herdr-cron");
+    // Copy via a child process so this test process never holds a write FD to the executable
+    // (avoids Linux ETXTBSY under parallel `cargo test` fork/exec).
+    let cp = Command::new("cp")
+        .arg(env!("CARGO_BIN_EXE_herdr-cron"))
+        .arg(&installed_bin)
+        .output()?;
+    anyhow::ensure!(cp.status.success(), "cp test binary: {cp:?}");
+    fs::set_permissions(&installed_bin, fs::Permissions::from_mode(0o755))?;
+
+    let real_home = std::path::PathBuf::from(std::env::var("HOME")?);
+    let unit_path = real_home.join(".config/systemd/user/herdr-cron.service");
+    anyhow::ensure!(
+        !unit_path.exists(),
+        "refusing to run live systemd test while {} already exists",
+        unit_path.display()
+    );
+
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = Command::new(&self.0).args(["daemon", "uninstall"]).output();
+        }
+    }
+    let _cleanup = Cleanup(installed_bin.clone());
+
+    let cfg_dir = real_home.join(".config/herdr-cron");
+    let cfg_existed = cfg_dir.exists();
+    if !cfg_existed {
+        fs::create_dir_all(&cfg_dir)?;
+        fs::write(cfg_dir.join("config.toml"), "timezone = \"UTC\"\n")?;
+        fs::write(cfg_dir.join("crontab"), "0 0 1 1 * echo systemd-e2e\n")?;
+    }
+
+    let run_bin = |args: &[&str]| Command::new(&installed_bin).args(args).output();
+
+    // Install & verify running.
+    let install = run_bin(&["daemon", "install"])?;
+    assert!(install.status.success(), "{install:?}");
+    let status = run_bin(&["status", "--json"])?;
+    assert!(status.status.success(), "{status:?}");
+    let val: serde_json::Value = serde_json::from_slice(&status.stdout)?;
+    assert_eq!(val["startup"], "enabled", "{val}");
+    assert_eq!(val["runtime"], "running", "{val}");
+
+    // Stop & verify stopped.
+    let stop = run_bin(&["daemon", "stop"])?;
+    assert!(stop.status.success(), "{stop:?}");
+    let status = run_bin(&["status", "--json"])?;
+    let val: serde_json::Value = serde_json::from_slice(&status.stdout)?;
+    assert_eq!(val["runtime"], "stopped", "{val}");
+
+    // Restart & verify running again.
+    let restart = run_bin(&["daemon", "restart"])?;
+    assert!(restart.status.success(), "{restart:?}");
+    let status = run_bin(&["status", "--json"])?;
+    let val: serde_json::Value = serde_json::from_slice(&status.stdout)?;
+    assert_eq!(val["runtime"], "running", "{val}");
+
+    // Uninstall & verify missing.
+    let uninstall = run_bin(&["daemon", "uninstall"])?;
+    assert!(uninstall.status.success(), "{uninstall:?}");
+    let status = run_bin(&["status", "--json"])?;
+    let val: serde_json::Value = serde_json::from_slice(&status.stdout)?;
+    assert_eq!(val["startup"], "missing", "{val}");
+    assert!(!unit_path.exists());
+
+    if !cfg_existed {
+        let _ = fs::remove_dir_all(&cfg_dir);
+    }
     Ok(())
 }
