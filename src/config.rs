@@ -295,6 +295,32 @@ impl Settings {
     }
 }
 
+/// Run history directory and retention policy for `history` / `history prune`.
+/// Needs no timezone, `hc`, or crontab.
+pub fn history_retention(
+    explicit_state_dir: Option<PathBuf>,
+) -> Result<(PathBuf, HistoryRetention)> {
+    let environment = Environment::capture();
+    if let Some(path) = explicit_state_dir {
+        return Ok((
+            environment.absolute_from_cwd(path)?,
+            HistoryRetention::default(),
+        ));
+    }
+    let home = home(&environment)?;
+    let file = read_file(&config_path(&environment, &home))?;
+    let dir = file
+        .state_dir
+        .unwrap_or_else(|| default_state_dir(&environment, &home));
+    let retention = HistoryRetention {
+        keep_per_job: file
+            .history_keep_per_job
+            .unwrap_or(DEFAULT_HISTORY_KEEP_PER_JOB),
+        max_days: file.history_max_days.unwrap_or(DEFAULT_HISTORY_MAX_DAYS),
+    };
+    Ok((dir, retention))
+}
+
 /// Run history directory for `history`: `explicit` (relative to the current
 /// directory) without reading the config file, else the same `state_dir` the
 /// scheduler uses. Needs no timezone, `hc`, or crontab.
@@ -1120,5 +1146,47 @@ hc_socket = "core.sock"
         write_config(home.path(), "[spaces]\nwork = \"not-an-id\"\n");
         let err = format!("{:#}", resolve(Overrides::default(), &env).unwrap_err());
         assert!(err.contains("spaces.work"), "{err}");
+    }
+
+    #[test]
+    fn retention_and_log_rotation_settings_parse_and_validate() {
+        let home = tempfile::tempdir().unwrap();
+        let env = environment(home.path(), &[]);
+        let defaults = resolve(Overrides::default(), &env).unwrap();
+        assert_eq!(defaults.retention, HistoryRetention::default());
+        assert_eq!(defaults.log_file, None);
+        assert_eq!(defaults.log_rotation, LogRotation::default());
+
+        let cfg = write_config(
+            home.path(),
+            "history_keep_per_job = 50\nhistory_max_days = 7\nlog_file = \"logs/serve.log\"\nlog_max_bytes = 8192\nlog_backups = 5\n",
+        );
+        let loaded = resolve(Overrides::default(), &env).unwrap();
+        assert_eq!(
+            loaded.retention,
+            HistoryRetention {
+                keep_per_job: 50,
+                max_days: 7,
+            }
+        );
+        assert_eq!(
+            loaded.log_file,
+            Some(cfg.parent().unwrap().join("logs/serve.log"))
+        );
+        assert_eq!(
+            loaded.log_rotation,
+            LogRotation {
+                max_bytes: 8192,
+                backups: 5,
+            }
+        );
+
+        write_config(home.path(), "log_max_bytes = 100\n");
+        let err = format!("{:#}", resolve(Overrides::default(), &env).unwrap_err());
+        assert!(err.contains("log_max_bytes"), "{err}");
+
+        write_config(home.path(), "log_backups = 99\n");
+        let err = format!("{:#}", resolve(Overrides::default(), &env).unwrap_err());
+        assert!(err.contains("log_backups"), "{err}");
     }
 }
