@@ -1,12 +1,15 @@
 # herdr-cron
 
 herdr-cron is user-level cron that plays nice with herdr core. It's a standalone supervisor built on
-top of hc and outside of system cron, optimized for herdr use cases including waking agents to perform
-specific tasks.
+top of hc and outside of system cron, optimized for herdr use cases including interacting with agents to
+perform specific tasks.
 
-## Quick start (macOS)
+## Getting started
 
-You need:
+herdr-cron has been developed to work on macOS. It should also work on [Linux](#Linux) but it hasn't been
+tested there extensively. Proper Linux support is forthcoming. Patches accepted in the meantime.
+
+To get started you need:
 
 - A macOS desktop login. SSH-only logins don't start the scheduler.
 - Herdr Core and `hc` ([download](https://herdr.dev/download/)).
@@ -27,54 +30,53 @@ You need:
 
    ```sh
    herdr-cron init         # writes config.toml and a Hello world crontab
-   herdr-cron check        # shows when it runs next
+   herdr-cron check        # displays configured jobs and their upcoming run schedule
    ```
 
-   `init` writes to `~/.config/herdr-cron/` (or `$XDG_CONFIG_HOME/herdr-cron/`). It won't touch existing files so it is safe to run more than once.
+   `init` writes to `~/.config/herdr-cron/` (or `$XDG_CONFIG_HOME/herdr-cron/`), and it will not touch existing files.
 
 3. **Start it at login**
 
    ```sh
    herdr-cron daemon install
-   herdr-cron doctor       # expect no errors
    ```
 
-   This installs a LaunchAgent that runs while you're logged in at the macOS desktop. You don't need an open terminal or Herdr.app.
+   This installs a LaunchAgent that runs while you're logged in at the macOS desktop. Once finished, `herdr-cron doctor`
+   should give you the all clear, and herdr-cron will execute the crontab as defined.
 
-4. **Confirm the first run.** After the time shown by `check` (up to 5 minutes):
-
-   ```sh
-   herdr-cron history --limit 1   # "succeeded" with "Hello world" output
-   ```
-
-5. **Add your own jobs.** Edit `~/.config/herdr-cron/crontab`, then preview it:
-
-   ```sh
-   herdr-cron check
-   ```
-
-   The scheduler rereads the crontab when it is edited. If the crontab has errors, it keeps the last valid version and logs a warning until they are fixed. Run `herdr-cron daemon restart` to apply an edit immediately.
+   Use `herdr-cron history` to list recent runs.
 
 ## Daily use
 
 | Task | Command |
 |---|---|
-| Recent runs and output | `herdr-cron history` (or `--per-job 5`) |
-| Scheduler status | `herdr-cron status` |
-| Stream change events | `herdr-cron events` (`--json`, `--once`, `--timeout S`) |
-| Scheduler log | `tail -f ~/Library/Logs/herdr-cron/daemon.log` |
-| List job terminals | `hc ls --all --label herdr-cron=true` |
-| Watch a running job | `hc attach <terminal>` (Ctrl+\ detaches) |
+| See scheduler status | `herdr-cron status` |
+| Recent runs and output | `herdr-cron history` |
+| Run health checks | `herdr-cron doctor` |
+| Pause herdr-cron (will restart on a new login) | `herdr-cron daemon stop` |
 | Apply `config.toml` changes or an upgrade | `herdr-cron daemon restart` |
-| Pause scheduling | `herdr-cron daemon stop` |
-| Health check | `herdr-cron doctor` |
+| Uninstall herdr-cron daemon, stopping it completely | `herdr-cron daemon uninstall` |
 | Agent manual | `herdr-cron --skill` |
 
-`doctor` checks your settings, whether the agent starts at login, and whether it is running now. It suggests fixes without changing anything. It uses color in a terminal; set `NO_COLOR=1` for plain text.
+`doctor` checks your settings, whether the agent starts at login, and whether it is running now. It suggests fixes without changing anything.
+If you're having problems, start there.
+
+### Adding new jobs
+
+To add new jobs edit `~/.config/herdr-cron/crontab`, then preview it:
+
+```sh
+herdr-cron check
+```
+
+The scheduler reloads the crontab when it is edited. If the crontab has errors, it keeps the last valid version and logs a warning until they are fixed.
+
+If you'd rather an agent do the work for you, point them at `herdr-cron --skill`, which contains everything an agent needs to work with herdr-cron.
 
 ### Scheduling agents
 
-Use `herdr-cron wake` and `herdr-cron send` in your crontab (or directly from a shell) to drive agents in Herdr Core:
+herdr-cron's core value prop is making it easy to schedule agents by leveraging herdr core. It includes two helper subcommands that encapsulate
+common `hc` usage patterns for working with agents: `wake` and `send`. Use these two in your crontab (or directly from a shell) to drive agents:
 
 - **`herdr-cron wake`** starts a **new** agent/terminal for each run (from an `hc` template or command).
   - **Context:** fresh every time.
@@ -98,15 +100,7 @@ Use `herdr-cron wake` and `herdr-cron send` in your crontab (or directly from a 
 
 Run `herdr-cron --skill` for the full agent manual (templates, space resolution, `--json` contracts, and safety rules).
 
-## Upgrade
-
-```sh
-git pull
-mise run install
-herdr-cron daemon restart
-```
-
-## Stop and start
+### Stopping and starting the daemon
 
 ```sh
 herdr-cron daemon stop      # stop scheduling; jobs already running continue
@@ -115,7 +109,15 @@ herdr-cron daemon restart   # start it again
 
 `daemon stop` leaves the LaunchAgent installed and enabled, so the scheduler also starts again with `daemon install` or at the next desktop login. To keep it off across logins, uninstall it.
 
-## Uninstall
+### Upgrading herdr-cron
+
+```sh
+git pull
+mise run install
+herdr-cron daemon restart
+```
+
+### Uninstalling
 
 ```sh
 herdr-cron daemon uninstall
@@ -126,21 +128,11 @@ rm ~/.local/bin/herdr-cron
 
 To remove everything, including your crontab, run `mise run uninstall` from the repository. It lists what it will delete and asks first; `mise run uninstall --yes` skips the question. It deletes `~/.local/bin/herdr-cron`, `~/.config/herdr-cron`, `~/.local/state/herdr-cron`, and `~/Library/Logs/herdr-cron`. Paths set in `config.toml` are only reported.
 
-## Linux and manual runs
+## Configuration and runtime behavior
 
-On Linux, there is no login service. Install and create a schedule as above, then run the scheduler yourself. To be able to attach to it, start it in an `hc` terminal:
+### Settings
 
-```sh
-hc run --bg --no-parent --name herdr-cron -- herdr-cron serve
-```
-
-`serve` stays in the foreground and reloads the crontab when it changes. Restart it to apply `config.toml` changes. Jobs already started survive a supervisor exit. `hc --keep` does not rerun programs. Both `check` and `serve` also accept an explicit crontab path.
-
-On macOS, use manual `serve` only for testing, and stop the LaunchAgent first with `herdr-cron daemon uninstall`. Only one scheduler can use a state directory at a time.
-
-## Settings
-
-`config.toml`, next to the crontab, can set any of these:
+`config.toml` can set any of these:
 
 ```toml
 crontab   = "crontab"                # The name of the crontab file, default: "crontab"
@@ -160,7 +152,7 @@ The LaunchAgent uses the resolved `hc` path, your home, and the relevant XDG and
 
 Run `daemon restart` to pick up changes to `config.toml`. It checks the crontab first; if the crontab has errors, the running scheduler is left alone. The LaunchAgent also records the `hc` path and Core settings. If `doctor` reports that the LaunchAgent does not match your settings (for example, after changing `hc`, `hc_session`, or `hc_socket`), run `herdr-cron daemon install` again. An unchanged install leaves a running scheduler alone. Run `daemon install` from the installed copy in `~/.local/bin`, not from a build directory.
 
-## Crontab rules
+### Crontab rules
 
 - Five time fields followed by a `/bin/sh -c` command. Blank lines and full-line comments are ignored. A `# name: <label>` comment immediately above a job line gives it a display name in `check` and the Herdr sidebar mod (blank lines or other comments reset it; duplicate names are rejected; renaming preserves job identity and history). Lists, ranges, steps, month and weekday names, and Sunday as `0` or `7` are supported. When both day fields are restricted, either may match.
 - Timezone comes from `--timezone`, `config.toml`, `TZ`, then the system timezone. Use an IANA name such as `America/New_York`. A skipped local time never fires. A repeated local time can fire twice, once per UTC instant, subject to overlap policy.
@@ -168,13 +160,27 @@ Run `daemon restart` to pick up changes to `config.toml`. It checks the crontab 
 - Edits apply while the scheduler runs (see quick start step 5). Deleting the crontab leaves the running scheduler with no jobs; it won't start again until the crontab exists.
 - Jobs start in `$HOME` unless `cwd` or `serve --cwd` is set, and inherit Herdr Core’s environment. Keep credentials out of commands: command text appears in supervisor logs and local history.
 
-## Runs and recovery
+### Runs and recovery
 
 - Different jobs may run concurrently. A job is skipped if its previous terminal is still live (non-waiting commands like `wake --detach` or `send` without `--wait` exit immediately, so they do not block later ticks). Missed runs (for example while the machine is asleep or the scheduler is stopped) are skipped and not caught up when it wakes. If Core cannot be reached, dispatch pauses until it can inspect existing runs again.
 - State lives in `$XDG_STATE_HOME/herdr-cron` or `~/.local/state/herdr-cron`. Use `--state-dir` for an independent schedule and keep it pointed at the same Core session when restarting. `serve` holds an exclusive OS file lock on `serve.lock` in that directory. A second supervisor exits with an error. The OS releases the lock when the supervisor exits, even after a crash.
 - The supervisor records each launch before asking Core to start the job. On restart, it matches labelled terminals to the ledger. A launch that may have happened but cannot be confirmed is marked `unknown`, never reissued.
 - Supervisor logs go to stderr and prefix each line with a UTC timestamp, `herdr-cron`, and a level. Run messages show the command, scheduled time (UTC), terminal ID, and exit status. Job output stays in `history`. For manual `serve`, set `RUST_LOG` to change the default level (`info`).
 - `history` shows the terminal ID, exit result and output tail (up to 1,000 scrollback lines plus the screen, capped at 64 KiB). It is not a raw stdout/stderr log. The supervisor removes finished terminals only after saving the result. Run history is not automatically pruned.
+
+## Linux
+
+herdr-cron should work on Linux, but it hasn't been tested extensively and there may be bugs. First-class Linux support is on the roadmap.
+
+On Linux, there is no login service. Install and create a schedule as above, then run the scheduler yourself. To be able to attach to it, start it in an `hc` terminal:
+
+```sh
+hc run --bg --no-parent --name herdr-cron -- herdr-cron serve
+```
+
+`serve` stays in the foreground and reloads the crontab when it changes. Restart it to apply `config.toml` changes. Jobs already started survive a supervisor exit. `hc --keep` does not rerun programs. Both `check` and `serve` also accept an explicit crontab path.
+
+On macOS, use manual `serve` only for testing, and stop the LaunchAgent first with `herdr-cron daemon uninstall`. Only one scheduler can use a state directory at a time.
 
 ## Herdr app mod
 
