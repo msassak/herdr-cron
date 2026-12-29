@@ -79,6 +79,7 @@ pub struct FreshReport {
     pub space: Option<String>,
     pub mode: FreshMode,
     pub status: Option<String>,
+    pub exit_code: Option<i32>,
     pub cleaned_up: bool,
     pub output: Option<String>,
 }
@@ -93,6 +94,9 @@ impl FreshReport {
         let _ = writeln!(out, "mode: {}", self.mode.as_str());
         if let Some(status) = &self.status {
             let _ = writeln!(out, "status: {status}");
+        }
+        if let Some(code) = self.exit_code {
+            let _ = writeln!(out, "exit_code: {code}");
         }
         let _ = writeln!(out, "cleaned_up: {}", self.cleaned_up);
         if let Some(output) = self.output.as_deref().filter(|s| !s.is_empty()) {
@@ -161,6 +165,7 @@ pub fn fresh(
             space: req.space.clone(),
             mode: FreshMode::Open,
             status: None,
+            exit_code: None,
             cleaned_up: false,
             output: None,
         });
@@ -168,6 +173,7 @@ pub fn fresh(
 
     let waited = core.wait_terminal(&launched.address, req.timeout)?;
     let output = core.read(&launched.address)?;
+    let nonzero_exit = waited.exit_code.filter(|&code| code != 0);
     let needs_attention =
         !waited.ended || matches!(waited.status.as_deref(), Some("blocked" | "error"));
     let cleaned_up = if needs_attention {
@@ -180,11 +186,41 @@ pub fn fresh(
         true
     };
 
+    if let Some(code) = nonzero_exit {
+        let detail = output.trim();
+        let msg = if detail.is_empty() {
+            format!("terminal {} exited with code {code}", launched.address)
+        } else {
+            format!(
+                "terminal {} exited with code {code}\n{detail}",
+                launched.address
+            )
+        };
+        return Err(CliError::new(ErrorKind::Error, anyhow!("{msg}")));
+    }
+
+    if waited.status.as_deref() == Some("error") {
+        let detail = output.trim();
+        let msg = if detail.is_empty() {
+            format!(
+                "terminal {} reported error status; left running for inspection",
+                launched.address
+            )
+        } else {
+            format!(
+                "terminal {} reported error status; left running for inspection\n{detail}",
+                launched.address
+            )
+        };
+        return Err(CliError::new(ErrorKind::Error, anyhow!("{msg}")));
+    }
+
     Ok(FreshReport {
         terminal: launched.address,
         space: req.space.clone(),
         mode: FreshMode::Wait,
         status: waited.status.or(Some(waited.reason)),
+        exit_code: waited.exit_code,
         cleaned_up,
         output: Some(output),
     })
@@ -546,6 +582,24 @@ mod tests {
         assert_eq!(report.status.as_deref(), Some("blocked"));
         assert!(blocked_core.killed.borrow().is_empty());
         assert!(blocked_core.removed.borrow().is_empty());
+
+        // Nonzero exit code cleans up finished terminal and returns Err with output.
+        let failed_core = FakeCore::default();
+        *failed_core.read_output.borrow_mut() = "OAuth refresh failed\n".into();
+        *failed_core.wait_result.borrow_mut() = Some(WaitOutcome {
+            ended: true,
+            reason: "exit".into(),
+            status: None,
+            exit_code: Some(1),
+        });
+        let err = fresh(&failed_core, &req).unwrap_err();
+        let msg = format!("{:#}", err.source);
+        assert!(
+            msg.contains("exited with code 1") && msg.contains("OAuth refresh failed"),
+            "{msg}"
+        );
+        assert!(failed_core.killed.borrow().is_empty());
+        assert_eq!(*failed_core.removed.borrow(), vec!["t99".to_owned()]);
     }
 
     #[test]

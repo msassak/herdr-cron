@@ -1020,6 +1020,29 @@ fn fresh_and_send_work_against_real_core() -> anyhow::Result<()> {
         .args(["get", "--json", synced_json["terminal"].as_str().unwrap()])
         .output()?;
     assert_eq!(gone.status.code(), Some(3), "{gone:?}");
+
+    // 8. fresh --wait propagates nonzero exit code as failure with output tail.
+    let failed = cli(&home)
+        .env("HERDR_CRON_HC", &wrapper)
+        .args([
+            "fresh",
+            "--json",
+            "--wait",
+            "--timeout",
+            "10",
+            "--command",
+            "/bin/sh",
+            "-c",
+            "echo boom-msg; exit 7",
+        ])
+        .output()?;
+    assert!(!failed.status.success(), "{failed:?}");
+    let failed_err: serde_json::Value = serde_json::from_slice(&failed.stderr)?;
+    let msg = failed_err["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("exited with code 7") && msg.contains("boom-msg"),
+        "{msg}"
+    );
     Ok(())
 }
 
